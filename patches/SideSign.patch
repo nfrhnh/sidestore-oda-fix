@@ -1,0 +1,2773 @@
+diff --git a/Sources/Anisette/AnisetteDataManager.swift b/Sources/Anisette/AnisetteDataManager.swift
+index 8c64485..586c7ae 100644
+--- a/Sources/Anisette/AnisetteDataManager.swift
++++ b/Sources/Anisette/AnisetteDataManager.swift
+@@ -187,6 +187,11 @@ public enum AnisetteError: LocalizedError, Sendable {
+     case invalidURL
+     case outdatedV1Server(server: URL, reason: String? = nil)
+     case serverListFetchFailed(String)
++    case macCoreADIDownloadFailed(String)
++    case macCoreADIInvalid(String)
++    case macIdentityInvalid(String)
++    case macProvisioningFailed(String)
++    case macResyncFailed(String)
+ 
+     public var errorDescription: String? {
+         switch self {
+@@ -228,6 +233,16 @@ public enum AnisetteError: LocalizedError, Sendable {
+             }
+         case .serverListFetchFailed(let reason):
+             return "Failed to fetch server list: \(reason)"
++        case .macCoreADIDownloadFailed(let reason):
++            return "Failed to download Apple's macOS CoreADI: \(reason)"
++        case .macCoreADIInvalid(let reason):
++            return "Apple's macOS CoreADI package is invalid: \(reason)"
++        case .macIdentityInvalid(let reason):
++            return "The on-device Mac identity is invalid: \(reason)"
++        case .macProvisioningFailed(let reason):
++            return "macOS CoreADI provisioning failed: \(reason)"
++        case .macResyncFailed(let reason):
++            return "macOS CoreADI resync failed: \(reason)"
+         }
+     }
+ }
+@@ -631,7 +646,8 @@ public final class AnisetteDataManager: @unchecked Sendable {
+         if let expectedSHA = oda.sha256, !expectedSHA.isEmpty {
+             let zipSHA = computeSHA256(data: zipData)
+             if zipSHA.caseInsensitiveCompare(expectedSHA) != .orderedSame {
+-                debugLog("[AnisetteDataManager] SHA-256 mismatch (expected: \(expectedSHA), actual: \(zipSHA)). Proceeding with extraction.")
++                debugLog("[AnisetteDataManager] SHA-256 mismatch (expected: \(expectedSHA), actual: \(zipSHA)). Refusing extraction.")
++                throw AnisetteError.sha256Mismatch(expected: expectedSHA, actual: zipSHA)
+             }
+         }
+ 
+diff --git a/Sources/Constants.swift b/Sources/Constants.swift
+index 53d3070..25d7516 100644
+--- a/Sources/Constants.swift
++++ b/Sources/Constants.swift
+@@ -15,7 +15,7 @@ public enum Constants {
+         public static let service        = "iCloud"
+         public static let headerVersion  = "1.0.1"
+         public static let authApp        = "com.apple.gs.xcode.auth"
+-        public static let userAgent      = "AuthKit/1 (Macintosh; OS X 26.6) (com.apple.dt.Xcode/26.0)"
++        public static let userAgent      = AnisetteConstants.defaultUserAgent
+     }
+ 
+     // https://idmsa.apple.com/appleauth/auth/devices
+@@ -32,6 +32,36 @@ public enum Constants {
+         public static let userAgent               = "Xcode"
+     }
+ 
++    public enum ClientInfo {
++        public static let akdBundle   = "com.apple.AuthKit/1 (com.apple.akd/1.0)"
++        public static let xcodeBundle = "com.apple.AOSKit/282 (com.apple.dt.Xcode/3594.4.19)"
++        public static let defaultPlatform = "<MacBookPro13,2> <Mac OS X;13.1;22C65>"
++
++        public static func platformPrefix(from clientInfo: String) -> String {
++            let groups = angleGroups(in: clientInfo)
++            guard groups.count >= 2 else { return defaultPlatform }
++            return "<\(groups[0])> <\(groups[1])>"
++        }
++
++        public static func xcodeClientInfo(from clientInfo: String) -> String {
++            "\(platformPrefix(from: clientInfo)) <\(xcodeBundle)>"
++        }
++
++        private static func angleGroups(in value: String) -> [String] {
++            var groups: [String] = []
++            var remainder = value[...]
++            while let start = remainder.firstIndex(of: "<") {
++                let afterStart = remainder.index(after: start)
++                guard let end = remainder[afterStart...].firstIndex(of: ">") else {
++                    break
++                }
++                groups.append(String(remainder[afterStart..<end]))
++                remainder = remainder[remainder.index(after: end)...]
++            }
++            return groups
++        }
++    }
++
+     public static let defaultAccountRepairMessage = "Your Apple ID requires account verification or terms agreement.\n" + 
+                                                     "Please sign in to developer.apple.com or appleid.apple.com."
+ 
+@@ -193,6 +223,7 @@ public enum HTTPStatusCodes {
+     public static let forbidden           = 403
+     public static let notFound            = 404
+     public static let tooManyRequests     = 429
++    public static let resyncRequired      = 434
+     public static let internalServerError = 500
+     public static let badGateway          = 502
+     public static let serviceUnavailable  = 503
+diff --git a/Sources/DeveloperPortal/Authentication.swift b/Sources/DeveloperPortal/Authentication.swift
+index 0b8e0f2..afec719 100644
+--- a/Sources/DeveloperPortal/Authentication.swift
++++ b/Sources/DeveloperPortal/Authentication.swift
+@@ -27,23 +27,7 @@ public extension DeveloperPortal {
+         debugLog("[SideSign] Starting authenticate...")
+         verboseLog("[SideSign] Authenticating Apple ID: \(sanitizedAppleID)")
+ 
+-        let clientDictionary: [String: any Sendable] = [
+-            "bootstrap": true,
+-            "icscrec": true,
+-            "pbe": false,
+-            "prkgen": true,
+-            "svct": customHeaders.grandSlam.service,
+-            "loc": anisetteData.locale,
+-            "X-Apple-Locale": anisetteData.locale,
+-            "X-Apple-I-MD": anisetteData.oneTimePassword,
+-            "X-Apple-I-MD-M": anisetteData.machineID,
+-            "X-Mme-Device-Id": anisetteData.deviceID,
+-            "X-Apple-I-MD-LU": anisetteData.localUserID,
+-            "X-Apple-I-MD-RINFO": anisetteData.routingInfo,
+-            "X-Apple-I-SRL-NO": anisetteData.serialNumber,
+-            "X-Apple-I-Client-Time": anisetteData.clientTime,
+-            "X-Apple-I-TimeZone": anisetteData.timeZone
+-        ]
++        var currentAnisetteData = anisetteData
+ 
+         guard let srpClient = SRPClient(),
+               let publicKey = srpClient.startAuthentication()
+@@ -57,14 +41,19 @@ public extension DeveloperPortal {
+         // 1. Send authentication 'init' request
+         let initParameters: [String: any Sendable] = [
+             "A2k": publicKey,
+-            "cpd": clientDictionary,
++            "cpd": makeClientDictionary(anisetteData: currentAnisetteData),
+             "ps": ["s2k", "s2k_fo"],
+             "o": "init",
+             "u": sanitizedAppleID
+         ]
+ 
+         debugLog("[SideSign] Sending authentication 'init' request...")
+-        let initResponse = try await sendAuthenticationRequest(parameters: initParameters, anisetteData: anisetteData)
++        let initResult = try await sendAuthenticationRequestWithResync(
++            parameters: initParameters,
++            anisetteData: currentAnisetteData
++        )
++        currentAnisetteData = initResult.anisetteData
++        let initResponse = initResult.response
+ 
+         guard let c = initResponse["c"] as? String,
+               let salt = initResponse["s"] as? Data,
+@@ -121,13 +110,18 @@ public extension DeveloperPortal {
+         // 2. Send authentication 'complete' request
+         let completeParameters: [String: any Sendable] = [
+             "c": c,
+-            "cpd": clientDictionary,
++            "cpd": makeClientDictionary(anisetteData: currentAnisetteData),
+             "M1": verificationMessage,
+             "o": "complete",
+             "u": sanitizedAppleID
+         ]
+ 
+-        let completeResponseDictionary = try await sendAuthenticationRequest(parameters: completeParameters, anisetteData: anisetteData)
++        let completeResult = try await sendAuthenticationRequestWithResync(
++            parameters: completeParameters,
++            anisetteData: currentAnisetteData
++        )
++        currentAnisetteData = completeResult.anisetteData
++        let completeResponseDictionary = completeResult.response
+         debugLog("[SideSign] SRP complete step finished.")
+ 
+         guard let encryptedData = completeResponseDictionary["spd"] as? Data else {
+@@ -200,7 +194,7 @@ public extension DeveloperPortal {
+         let twoFactorAuthContext = TwoFactorAuthContext(
+             dsid: dsid,
+             idmsToken: idmsToken,
+-            anisetteData: anisetteData,
++            anisetteData: currentAnisetteData,
+             xcodeVersion: xcodeVersion
+         )
+ 
+@@ -223,7 +217,7 @@ public extension DeveloperPortal {
+                     try await authenticate(
+                         appleID: unsanitizedAppleID,
+                         password: password,
+-                        anisetteData: anisetteData,
++                        anisetteData: currentAnisetteData,
+                         xcodeVersion: xcodeVersion,
+                         machinePassword: machinePassword,
+                         accountRepairHandler: accountRepairHandler,
+@@ -281,17 +275,24 @@ public extension DeveloperPortal {
+             "app": [app],
+             "c": c,
+             "checksum": checksum,
+-            "cpd": clientDictionary,
++            "cpd": makeClientDictionary(anisetteData: currentAnisetteData),
+             "o": "apptokens",
+             "t": idmsToken,
+             "u": dsid
+         ]
+ 
+-        let fetchedToken = try await fetchAuthToken(app: app, parameters: appTokensParameters, sessionKey: sessionKey, anisetteData: anisetteData)
++        let fetched = try await fetchAuthToken(
++            app: app,
++            parameters: appTokensParameters,
++            sessionKey: sessionKey,
++            anisetteData: currentAnisetteData
++        )
++        currentAnisetteData = fetched.anisetteData
++        let fetchedToken = fetched.token
+         let session = Session(
+             dsid: dsid,
+             authToken: fetchedToken.token,
+-            anisetteData: anisetteData,
++            anisetteData: currentAnisetteData,
+             xcodeVersion: xcodeVersion,
+             machinePassword: machinePassword,
+             creationDate: fetchedToken.creationDate,
+@@ -302,7 +303,67 @@ public extension DeveloperPortal {
+         return AuthSession(account: account, session: session)
+     }
+ 
++    internal struct AuthenticationRequestResult {
++        let response: [String: any Sendable]
++        let anisetteData: AnisetteData
++    }
++
+     func sendAuthenticationRequest(parameters requestParameters: [String: any Sendable], anisetteData: AnisetteData) async throws -> [String: any Sendable] {
++        try await sendAuthenticationRequestWithResync(
++            parameters: requestParameters,
++            anisetteData: anisetteData
++        ).response
++    }
++
++    internal func sendAuthenticationRequestWithResync(
++        parameters requestParameters: [String: any Sendable],
++        anisetteData: AnisetteData
++    ) async throws -> AuthenticationRequestResult {
++        var currentAnisetteData = anisetteData
++        var currentParameters = requestParameters
++        var didResync = false
++
++        while true {
++            if currentParameters["cpd"] != nil {
++                currentParameters["cpd"] = makeClientDictionary(anisetteData: currentAnisetteData)
++            }
++
++            do {
++                let response = try await performAuthenticationRequest(
++                    parameters: currentParameters,
++                    anisetteData: currentAnisetteData
++                )
++                return AuthenticationRequestResult(
++                    response: response,
++                    anisetteData: currentAnisetteData
++                )
++            } catch let challenge as AnisetteResyncChallenge {
++                guard !didResync else {
++                    throw ServerError.underlyingError(
++                        code: -22421,
++                        message: "Apple still requires anisette resync (hsc 434) after one retry"
++                    )
++                }
++                guard let handler = resyncHandler else {
++                    throw ServerError.underlyingError(
++                        code: -22421,
++                        message: "Apple requires anisette resync (hsc 434), but no resync handler is configured"
++                    )
++                }
++                currentAnisetteData = try await handler(challenge.sim)
++                didResync = true
++            }
++        }
++    }
++
++    private struct AnisetteResyncChallenge: Error {
++        let sim: String
++    }
++
++    private func performAuthenticationRequest(
++        parameters requestParameters: [String: any Sendable],
++        anisetteData: AnisetteData
++    ) async throws -> [String: any Sendable] {
+         let requestURL = Constants.URLs.grandSlamAuth
+         let h = customHeaders
+ 
+@@ -321,7 +382,7 @@ public extension DeveloperPortal {
+             "Content-Type": "text/x-xml-plist",
+             "X-MMe-Client-Info": anisetteData.clientInfo,
+             "Accept": "*/*",
+-            "User-Agent": h.grandSlam.userAgent,
++            "User-Agent": anisetteData.userAgent,
+             "Connection": "close"
+         ]
+         headers.forEach { request.setValue($1, forHTTPHeaderField: $0) }
+@@ -339,27 +400,55 @@ public extension DeveloperPortal {
+         }
+ 
+         let httpResponse = response as? HTTPURLResponse
+-        let statusCode = httpResponse?.statusCode ?? 0
++        let statusCode = httpResponse?.safeStatusCode ?? 0
++
++        if statusCode == HTTPStatusCodes.tooManyRequests {
++            throw DeveloperPortalError.tooManyAttempts(
++                cause: "Apple returned HTTP 429. Wait before retrying."
++            )
++        }
++
++        let responseDictionary = data.isEmpty ? nil : parsePlistOrJSON(data)
++        let dictionary = (responseDictionary?["Response"] as? [String: any Sendable]) ?? responseDictionary
++        let status = dictionary?["Status"] as? [String: any Sendable]
++        let errorCode = intValue(status?["ec"]) ?? 0
++        let hsc = intValue(status?["hsc"])
++
++        if statusCode == HTTPStatusCodes.resyncRequired
++            || hsc == 434
++            || errorCode == -22421 {
++            if let sim = extractSIM(from: status, response: response) {
++                throw AnisetteResyncChallenge(sim: sim)
++            }
++            throw ServerError.underlyingError(
++                code: -22421,
++                message: "Apple requires anisette resync (hsc 434) but returned no X-Apple-I-MD-DATA"
++            )
++        }
+ 
+         guard !data.isEmpty else {
+             debugLog("[SideSign] Auth endpoint returned 0 bytes (HTTP \(statusCode))")
+             throw ServerError.badServerResponse(reason: "Auth endpoint returned empty response (0 bytes)", jsonPayload: "0 bytes")
+         }
+ 
+-        guard let responseDictionary = parsePlistOrJSON(data) else {
++        guard let responseDictionary else {
+             let rawStr = String(data: data, encoding: .utf8) ?? data.hexEncodedString()
+             debugLog("[SideSign] Auth endpoint returned invalid response format: \(rawStr)")
+             throw ServerError.invalidResponseFormat(rawPayload: rawStr)
+         }
+ 
+-        let dictionary = (responseDictionary["Response"] as? [String: any Sendable]) ?? responseDictionary
+-        guard let status = dictionary["Status"] as? [String: any Sendable] else {
++        guard let dictionary else {
++            let rawStr = prettyJSONString(from: responseDictionary)
++            debugLog("[SideSign] Auth endpoint response missing 'Response': \(rawStr)")
++            throw ServerError.missingKey(key: "Response", jsonPayload: rawStr)
++        }
++
++        guard let status else {
+             let rawStr = prettyJSONString(from: responseDictionary)
+             debugLog("[SideSign] Auth endpoint response missing 'Status': \(rawStr)")
+             throw ServerError.missingKey(key: "Status", jsonPayload: rawStr)
+         }
+ 
+-        let errorCode = status["ec"] as? Int ?? 0
+         if errorCode != 0 {
+             let errorDesc = status["em"] as? String
+             debugLog("[SideSign] Auth endpoint returned error code \(errorCode): \(errorDesc ?? "No error message")")
+@@ -379,6 +468,26 @@ public extension DeveloperPortal {
+         return dictionary
+     }
+ 
++    private func makeClientDictionary(anisetteData: AnisetteData) -> [String: any Sendable] {
++        [
++            "bootstrap": true,
++            "icscrec": true,
++            "pbe": false,
++            "prkgen": true,
++            "svct": customHeaders.grandSlam.service,
++            "loc": anisetteData.locale,
++            "X-Apple-Locale": anisetteData.locale,
++            "X-Apple-I-MD": anisetteData.oneTimePassword,
++            "X-Apple-I-MD-M": anisetteData.machineID,
++            "X-Mme-Device-Id": anisetteData.deviceID,
++            "X-Apple-I-MD-LU": anisetteData.localUserID,
++            "X-Apple-I-MD-RINFO": anisetteData.routingInfo,
++            "X-Apple-I-SRL-NO": anisetteData.serialNumber,
++            "X-Apple-I-Client-Time": anisetteData.clientTime,
++            "X-Apple-I-TimeZone": anisetteData.timeZone
++        ]
++    }
++
+     private struct FetchedAuthToken {
+         let token: String
+         let creationDate: Date
+@@ -386,8 +495,17 @@ public extension DeveloperPortal {
+         let timeToLive: TimeInterval?
+     }
+ 
+-    private func fetchAuthToken(app: String, parameters: [String: any Sendable], sessionKey: Data, anisetteData: AnisetteData) async throws -> FetchedAuthToken {
+-        let responseDictionary = try await sendAuthenticationRequest(parameters: parameters, anisetteData: anisetteData)
++    private func fetchAuthToken(
++        app: String,
++        parameters: [String: any Sendable],
++        sessionKey: Data,
++        anisetteData: AnisetteData
++    ) async throws -> (token: FetchedAuthToken, anisetteData: AnisetteData) {
++        let result = try await sendAuthenticationRequestWithResync(
++            parameters: parameters,
++            anisetteData: anisetteData
++        )
++        let responseDictionary = result.response
+ 
+         guard let encryptedToken = responseDictionary["et"] as? Data else {
+             let payload = prettyJSONString(from: responseDictionary)
+@@ -459,7 +577,15 @@ public extension DeveloperPortal {
+ 
+         let expiryDesc = expirationDate.map { ISO8601DateFormatter().string(from: $0) } ?? "unspecified"
+         debugLog("[SideSign] Successfully obtained auth token for app: \(app) (TTL: \(ttlDesc), Expiry: \(expiryDesc))")
+-        return FetchedAuthToken(token: authToken, creationDate: now, expirationDate: expirationDate, timeToLive: timeToLive)
++        return (
++            FetchedAuthToken(
++                token: authToken,
++                creationDate: now,
++                expirationDate: expirationDate,
++                timeToLive: timeToLive
++            ),
++            result.anisetteData
++        )
+     }
+ 
+     private func parseTrustedPhoneNumbers(from dict: [String: any Sendable]?) -> [TrustedPhoneNumber] {
+@@ -911,7 +1037,7 @@ public extension DeveloperPortal {
+             "X-Apple-I-MD": a.oneTimePassword,
+             "X-Apple-I-MD-M": a.machineID,
+             "X-Mme-Device-Id": a.deviceID,
+-            "X-MMe-Client-Info": a.clientInfo,
++            "X-MMe-Client-Info": Constants.ClientInfo.xcodeClientInfo(from: a.clientInfo),
+             "X-Apple-I-MD-LU": a.localUserID,
+             "X-Apple-I-MD-RINFO": a.routingInfo,
+             "X-Apple-I-SRL-NO": a.serialNumber,
+@@ -924,7 +1050,7 @@ public extension DeveloperPortal {
+         return request
+     }
+ 
+-    private func parsePlistOrJSON(_ data: Data) -> [String: any Sendable]? {
++    internal func parsePlistOrJSON(_ data: Data) -> [String: any Sendable]? {
+            (try? PropertyListSerialization.propertyList(from: data, format: nil)) as? [String: any Sendable]
+         ?? (try? JSONSerialization.jsonObject(with: data, options: [])) as? [String: any Sendable]
+     }
+diff --git a/Sources/DeveloperPortal/DeveloperPortalAPI.swift b/Sources/DeveloperPortal/DeveloperPortalAPI.swift
+index dfea7cc..87f2b8f 100644
+--- a/Sources/DeveloperPortal/DeveloperPortalAPI.swift
++++ b/Sources/DeveloperPortal/DeveloperPortalAPI.swift
+@@ -242,6 +242,8 @@ public final class DeveloperPortal: DeveloperPortalAPI, Sendable {
+ 
+     public static let shared = DeveloperPortal()
+ 
++    public typealias ResyncHandler = @Sendable (String) async throws -> AnisetteData
++
+     public var customHeaders: SideSignHeaders {
+         get { headersLock.withLock { cachedCustomHeaders } }
+         set { headersLock.withLock { cachedCustomHeaders = newValue } }
+@@ -249,6 +251,13 @@ public final class DeveloperPortal: DeveloperPortalAPI, Sendable {
+     private let headersLock = NSLock()
+     private nonisolated(unsafe) var cachedCustomHeaders: SideSignHeaders
+ 
++    public var resyncHandler: ResyncHandler? {
++        get { resyncHandlerLock.withLock { cachedResyncHandler } }
++        set { resyncHandlerLock.withLock { cachedResyncHandler = newValue } }
++    }
++    private let resyncHandlerLock = NSLock()
++    private nonisolated(unsafe) var cachedResyncHandler: ResyncHandler?
++
+     public let baseURL               = Constants.URLs.developerServicesBase
+     public let servicesBaseURL       = Constants.URLs.developerServicesV1Base
+     public let portalServicesBaseURL = Constants.URLs.developerPortalV1Base
+@@ -308,49 +317,58 @@ public final class DeveloperPortal: DeveloperPortalAPI, Sendable {
+         )
+ 
+         let url = URL(string: "\(requestURL.absoluteString)?clientId=\(h.developerServices.clientID)")!
+-        var request = URLRequest(url: url)
+-        request.httpMethod = "POST"
+-        request.httpBody = bodyData
+-
+-        let a = apiSession.anisetteData
+-        let headers: [String: String] = [
+-            "Content-Type": "text/x-xml-plist",
+-            "User-Agent": h.developerServices.userAgent,
+-            "Accept": "text/x-xml-plist",
+-            "Accept-Language": "en-us",
+-            "X-Apple-App-Info": h.grandSlam.authApp,
+-            "X-Xcode-Version": apiSession.xcodeVersion,
+-            "X-Apple-I-Identity-Id": apiSession.dsid,
+-            "X-Apple-GS-Token": apiSession.authToken,
+-            "X-Apple-I-MD-M": a.machineID,
+-            "X-Apple-I-MD": a.oneTimePassword,
+-            "X-Apple-I-MD-LU": a.localUserID,
+-            "X-Apple-I-MD-RINFO": a.routingInfo,
+-            "X-Mme-Device-Id": a.deviceID,
+-            "X-MMe-Client-Info": a.clientInfo,
+-            "X-Apple-I-Client-Time": a.clientTime,
+-            "X-Apple-Locale": a.locale,
+-            "X-Apple-I-Locale": a.locale,
+-            "X-Apple-I-TimeZone": a.timeZone
+-        ]
+-
+-        headers.forEach { request.setValue($1, forHTTPHeaderField: $0) }
+-
+-        verboseLog("[SideSign] sendRequest: \(url.absoluteString)")
+-        if let allHeaders = request.allHTTPHeaderFields {
+-            verboseLog("[SideSign] sendRequest HTTP headers: \(prettyJSONString(from: sanitizeHeadersForLogging(allHeaders)))")
+-        }
+-
+-        let (data, response): (Data, URLResponse)
++        let data: Data
++        let response: URLResponse
+         do {
+-            (data, response) = try await session.data(for: request)
++            let result = try await sendWithResync(session: apiSession) { currentSession in
++                var request = URLRequest(url: url)
++                request.httpMethod = "POST"
++                request.httpBody = bodyData
++
++                let a = currentSession.anisetteData
++                let headers: [String: String] = [
++                    "Content-Type": "text/x-xml-plist",
++                    "User-Agent": h.developerServices.userAgent,
++                    "Accept": "text/x-xml-plist",
++                    "Accept-Language": "en-us",
++                    "X-Apple-App-Info": h.grandSlam.authApp,
++                    "X-Xcode-Version": currentSession.xcodeVersion,
++                    "X-Apple-I-Identity-Id": currentSession.dsid,
++                    "X-Apple-GS-Token": currentSession.authToken,
++                    "X-Apple-I-MD-M": a.machineID,
++                    "X-Apple-I-MD": a.oneTimePassword,
++                    "X-Apple-I-MD-LU": a.localUserID,
++                    "X-Apple-I-MD-RINFO": a.routingInfo,
++                    "X-Mme-Device-Id": a.deviceID,
++                    "X-MMe-Client-Info": Constants.ClientInfo.xcodeClientInfo(from: a.clientInfo),
++                    "X-Apple-I-Client-Time": a.clientTime,
++                    "X-Apple-Locale": a.locale,
++                    "X-Apple-I-Locale": a.locale,
++                    "X-Apple-I-TimeZone": a.timeZone
++                ]
++                headers.forEach { request.setValue($1, forHTTPHeaderField: $0) }
++
++                verboseLog("[SideSign] sendRequest: \(url.absoluteString)")
++                if let allHeaders = request.allHTTPHeaderFields {
++                    verboseLog("[SideSign] sendRequest HTTP headers: \(prettyJSONString(from: sanitizeHeadersForLogging(allHeaders)))")
++                }
++                return request
++            }
++            data = result.data
++            response = result.response
+         } catch {
+             debugLog("[SideSign] sendRequest network error: \(error)")
+             throw error
+         }
+ 
+         let httpResponse = response as? HTTPURLResponse
+-        let statusCode = httpResponse?.statusCode ?? 0
++        let statusCode = httpResponse?.safeStatusCode ?? 0
++
++        if statusCode == HTTPStatusCodes.tooManyRequests {
++            throw DeveloperPortalError.tooManyAttempts(
++                cause: "Apple returned HTTP 429. Wait before retrying."
++            )
++        }
+ 
+         guard !data.isEmpty else {
+             if statusCode == HTTPStatusCodes.noContent || T.self == EmptyResponse.self {
+@@ -403,8 +421,6 @@ public final class DeveloperPortal: DeveloperPortalAPI, Sendable {
+                                            includeAnisette: Bool = true,
+                                            resultCodeHandler: ((Int, String) -> Error?)? = nil) async throws -> T
+     {
+-        var request = originalRequest
+-
+         var items = [URLQueryItem(name: "teamId", value: team.identifier)]
+         additionalParameters?.forEach { items.append(.init(name: $0, value: $1)) }
+ 
+@@ -413,59 +429,70 @@ public final class DeveloperPortal: DeveloperPortalAPI, Sendable {
+         let query = comps.query ?? ""
+ 
+         let bodyData = try JSONSerialization.data(withJSONObject: ["urlEncodedQueryParams": query])
+-        let methodOverride = request.httpMethod ?? "GET"
+-
+-        request.httpMethod = "POST"
+-        request.httpBody = bodyData
+-        request.setValue(methodOverride, forHTTPHeaderField: "X-HTTP-Method-Override")
++        let methodOverride = originalRequest.httpMethod ?? "GET"
+ 
+         let h = customHeaders
+-        var headers: [String: String] = [
+-            "Content-Type": "application/vnd.api+json",
+-            "User-Agent": h.developerServices.userAgent,
+-            "Accept": "application/vnd.api+json",
+-            "Accept-Language": "en-us",
+-            "X-Apple-App-Info": h.grandSlam.authApp,
+-            "X-Xcode-Version": apiSession.xcodeVersion,
+-            "X-Apple-I-Identity-Id": apiSession.dsid,
+-            "X-Apple-GS-Token": apiSession.authToken
+-        ]
+-
+-        if includeAnisette {
+-            let a = apiSession.anisetteData
+-            headers["X-Apple-I-MD-M"] = a.machineID
+-            headers["X-Apple-I-MD"] = a.oneTimePassword
+-            headers["X-Apple-I-MD-LU"] = a.localUserID
+-            headers["X-Apple-I-MD-RINFO"] = a.routingInfo
+-            headers["X-Mme-Device-Id"] = a.deviceID
+-            headers["X-MMe-Client-Info"] = a.clientInfo
+-            headers["X-Apple-I-Client-Time"] = a.clientTime
+-            headers["X-Apple-Locale"] = a.locale
+-            headers["X-Apple-I-Locale"] = a.locale
+-            headers["X-Apple-I-TimeZone"] = a.timeZone
+-        }
++        let data: Data
++        let response: URLResponse
++        do {
++            let result = try await sendWithResync(session: apiSession) { currentSession in
++                var request = originalRequest
++                request.httpMethod = "POST"
++                request.httpBody = bodyData
++                request.setValue(methodOverride, forHTTPHeaderField: "X-HTTP-Method-Override")
++
++                var headers: [String: String] = [
++                    "Content-Type": "application/vnd.api+json",
++                    "User-Agent": h.developerServices.userAgent,
++                    "Accept": "application/vnd.api+json",
++                    "Accept-Language": "en-us",
++                    "X-Apple-App-Info": h.grandSlam.authApp,
++                    "X-Xcode-Version": currentSession.xcodeVersion,
++                    "X-Apple-I-Identity-Id": currentSession.dsid,
++                    "X-Apple-GS-Token": currentSession.authToken
++                ]
++
++                if includeAnisette {
++                    let a = currentSession.anisetteData
++                    headers["X-Apple-I-MD-M"] = a.machineID
++                    headers["X-Apple-I-MD"] = a.oneTimePassword
++                    headers["X-Apple-I-MD-LU"] = a.localUserID
++                    headers["X-Apple-I-MD-RINFO"] = a.routingInfo
++                    headers["X-Mme-Device-Id"] = a.deviceID
++                    headers["X-MMe-Client-Info"] = Constants.ClientInfo.xcodeClientInfo(from: a.clientInfo)
++                    headers["X-Apple-I-Client-Time"] = a.clientTime
++                    headers["X-Apple-Locale"] = a.locale
++                    headers["X-Apple-I-Locale"] = a.locale
++                    headers["X-Apple-I-TimeZone"] = a.timeZone
++                }
+ 
+-        headers.forEach { request.setValue($1, forHTTPHeaderField: $0) }
++                headers.forEach { request.setValue($1, forHTTPHeaderField: $0) }
+ 
+-        verboseLog("[SideSign] sendServicesRequest to: \(request.url?.absoluteString ?? "unknown URL")")
+-        verboseLog("[SideSign] sendServicesRequest parameters: \(additionalParameters ?? [:])")
+-        if let allHeaders = request.allHTTPHeaderFields {
+-            verboseLog("[SideSign] sendServicesRequest HTTP headers: \(prettyJSONString(from: sanitizeHeadersForLogging(allHeaders)))")
+-        }
+-
+-        let (data, response): (Data, URLResponse)
+-        do {
+-            (data, response) = try await session.data(for: request)
++                verboseLog("[SideSign] sendServicesRequest to: \(request.url?.absoluteString ?? "unknown URL")")
++                verboseLog("[SideSign] sendServicesRequest parameters: \(additionalParameters ?? [:])")
++                if let allHeaders = request.allHTTPHeaderFields {
++                    verboseLog("[SideSign] sendServicesRequest HTTP headers: \(prettyJSONString(from: sanitizeHeadersForLogging(allHeaders)))")
++                }
++                return request
++            }
++            data = result.data
++            response = result.response
+         } catch {
+             debugLog("[SideSign] sendServicesRequest network error: \(error)")
+             throw error
+         }
+ 
+         let httpResponse = response as? HTTPURLResponse
+-        let statusCode = httpResponse?.statusCode ?? 0
++        let statusCode = httpResponse?.safeStatusCode ?? 0
+         let isDelete = methodOverride == "DELETE"
+         let isNoContent = statusCode == HTTPStatusCodes.noContent
+ 
++        if statusCode == HTTPStatusCodes.tooManyRequests {
++            throw DeveloperPortalError.tooManyAttempts(
++                cause: "Apple returned HTTP 429. Wait before retrying."
++            )
++        }
++
+         guard !data.isEmpty else {
+             if isDelete || isNoContent || T.self == EmptyResponse.self {
+                 verboseLog("[SideSign] sendServicesRequest: successful empty response for DELETE or \(HTTPStatusCodes.noContent)")
+diff --git a/Tests/SideSignTests/SideSignTests.swift b/Tests/SideSignTests/SideSignTests.swift
+index 81e54fe..1be830e 100644
+--- a/Tests/SideSignTests/SideSignTests.swift
++++ b/Tests/SideSignTests/SideSignTests.swift
+@@ -7,6 +7,7 @@
+ //
+ 
+ import Testing
++import Foundation
+ @testable import SideSign
+ import CodeSignKit
+ import GSACryptoKit
+diff --git a/Sources/Anisette/MacCoreADIFetcher.swift b/Sources/Anisette/MacCoreADIFetcher.swift
+new file mode 100644
+index 0000000..781ab5e
+--- /dev/null
++++ b/Sources/Anisette/MacCoreADIFetcher.swift
+@@ -0,0 +1,243 @@
++//
++//  MacCoreADIFetcher.swift
++//  SideSign
++//
++//  Downloads Apple's x86_64 macOS CoreADI from the pinned iTunes 12.8.3 payload and extracts the
++//  x86_64 Mach-O slice. Nothing is written until both the installer payload and the extracted
++//  library match their pinned SHA-256 values.
++//
++
++import Foundation
++import Crypto
++import AnisetteKit
++
++enum MacCoreADIFetcher {
++    static let libraryFileName = "CoreADI-4.19-x86_64"
++
++    // The _vdfut768ig dispatcher offset in the pinned x86_64 slice.
++    static let dispatchOffset: UInt64 = 0x979A0
++
++    private static let dmgURL = URL(
++        string: "https://secure-appldnld.apple.com/itunes12/"
++            + "041-56365-20210413-79A5AC6D-6B0A-46EC-B399-5A381183E3BE/iTunes12.8.3.dmg"
++    )!
++    private static let payloadOffset: Int64 = 184_678_769
++    private static let payloadLength = 3_471_595
++    private static let payloadSHA256 =
++        "8a6c068c95036326eb2d2885fa60912ed0f7229d0939ae92934a70a3bb6cf025"
++    private static let coreADISHA256 =
++        "2eafc3c79c7f41a8afbfbeaaf23ee5dab5ad5bda55ec8e54dbc0ddf1d20ce630"
++    private static let coreADILength = 1_676_560
++    private static let frameworkPath =
++        "System/Library/PrivateFrameworks/CoreADI.framework/Versions/A/CoreADI"
++    private static let cpuTypeX8664: UInt32 = 0x01000007
++    private static let fatMagic: UInt32 = 0xCAFEBABE
++
++    static func ensureLibrary(at target: URL) async throws -> Data {
++        if let existing = try? Data(contentsOf: target),
++           matchesExpectedLibrary(existing) {
++            return existing
++        }
++
++        let payload = try await fetchPayload()
++        let library = try extract(payload: payload)
++        try MacODAStorage.writeAtomic(library, to: target)
++        return library
++    }
++
++    static func matchesExpectedLibrary(_ data: Data) -> Bool {
++        data.count == coreADILength && sha256Hex(data) == coreADISHA256
++    }
++
++    private static func fetchPayload() async throws -> Data {
++        var request = URLRequest(url: dmgURL)
++        request.httpMethod = "GET"
++        request.cachePolicy = .reloadIgnoringLocalCacheData
++        request.timeoutInterval = 120
++        let rangeEnd = payloadOffset + Int64(payloadLength) - 1
++        request.setValue("bytes=\(payloadOffset)-\(rangeEnd)", forHTTPHeaderField: "Range")
++
++        let data: Data
++        let response: URLResponse
++        do {
++            (data, response) = try await URLSession.shared.data(for: request)
++        } catch {
++            throw AnisetteError.macCoreADIDownloadFailed(
++                "Could not reach Apple's installer server: \(error.localizedDescription)"
++            )
++        }
++
++        let status = (response as? HTTPURLResponse)?.statusCode ?? -1
++        guard status == 206 else {
++            throw AnisetteError.macCoreADIDownloadFailed(
++                "Apple returned HTTP \(status) to the range request; expected 206 Partial Content"
++            )
++        }
++        guard data.count == payloadLength else {
++            throw AnisetteError.macCoreADIDownloadFailed(
++                "Expected \(payloadLength) payload bytes, received \(data.count)"
++            )
++        }
++        return data
++    }
++
++    static func extract(payload: Data) throws -> Data {
++        let payloadHash = sha256Hex(payload)
++        guard payloadHash == payloadSHA256 else {
++            throw AnisetteError.sha256Mismatch(expected: payloadSHA256, actual: payloadHash)
++        }
++
++        let cpio: Data
++        do {
++            cpio = try MacCoreADI.gunzip(payload, maxOutput: 64 * 1024 * 1024)
++        } catch {
++            throw AnisetteError.macCoreADIInvalid(
++                "Could not decompress the installer payload: \(error.localizedDescription)"
++            )
++        }
++
++        let framework = try fileFromCPIO(cpio, wanted: frameworkPath)
++        let library = try sliceMachO(framework, cpuType: cpuTypeX8664)
++        guard library.count == coreADILength else {
++            throw AnisetteError.macCoreADIInvalid(
++                "Unexpected x86_64 CoreADI size: \(library.count) bytes"
++            )
++        }
++        let libraryHash = sha256Hex(library)
++        guard libraryHash == coreADISHA256 else {
++            throw AnisetteError.sha256Mismatch(expected: coreADISHA256, actual: libraryHash)
++        }
++        return library
++    }
++
++    private static func fileFromCPIO(_ data: Data, wanted: String) throws -> Data {
++        let headerLength = 76
++        var offset = 0
++
++        while offset + headerLength <= data.count {
++            let magic = String(
++                data: data[offset..<(offset + 6)],
++                encoding: .ascii
++            )
++            guard magic == "070707" else {
++                throw AnisetteError.macCoreADIInvalid(
++                    "Installer payload is not an odc cpio archive at offset \(offset)"
++                )
++            }
++
++            let nameSize = try octal(
++                data,
++                offset: offset + 59,
++                length: 6
++            )
++            let fileSize = try octal(
++                data,
++                offset: offset + 65,
++                length: 11
++            )
++            let nameStart = offset + headerLength
++            guard nameSize >= 1,
++                  nameSize <= UInt64(data.count - nameStart) else {
++                throw AnisetteError.macCoreADIInvalid(
++                    "Truncated cpio entry at offset \(offset)"
++                )
++            }
++
++            let nameLength = Int(nameSize)
++            let nameData = data[nameStart..<(nameStart + nameLength - 1)]
++            guard let rawName = String(data: nameData, encoding: .utf8) else {
++                throw AnisetteError.macCoreADIInvalid(
++                    "Cpio entry has a non-UTF-8 name at offset \(offset)"
++                )
++            }
++
++            let dataStart = nameStart + nameLength
++            guard fileSize <= UInt64(data.count - dataStart) else {
++                throw AnisetteError.macCoreADIInvalid(
++                    "Truncated cpio data for \(rawName)"
++                )
++            }
++            if rawName == "TRAILER!!!" {
++                break
++            }
++
++            let name = rawName.hasPrefix("./") ? String(rawName.dropFirst(2)) : rawName
++            let size = Int(fileSize)
++            if name == wanted && size > 0 {
++                return Data(data[dataStart..<(dataStart + size)])
++            }
++            offset = dataStart + size
++        }
++
++        throw AnisetteError.macCoreADIInvalid(
++            "\(wanted) is missing from the installer payload"
++        )
++    }
++
++    private static func octal(
++        _ data: Data,
++        offset: Int,
++        length: Int
++    ) throws -> UInt64 {
++        guard offset >= 0, length > 0, offset + length <= data.count else {
++            throw AnisetteError.macCoreADIInvalid("Truncated cpio octal field")
++        }
++        var value: UInt64 = 0
++        for index in offset..<(offset + length) {
++            let byte = data[index]
++            guard byte >= 0x30, byte <= 0x37 else {
++                throw AnisetteError.macCoreADIInvalid(
++                    "Invalid octal field in cpio header"
++                )
++            }
++            let digit = UInt64(byte - 0x30)
++            let (shifted, overflow1) = value.multipliedReportingOverflow(by: 8)
++            let (sum, overflow2) = shifted.addingReportingOverflow(digit)
++            guard !overflow1, !overflow2 else {
++                throw AnisetteError.macCoreADIInvalid("Cpio field overflows 64 bits")
++            }
++            value = sum
++        }
++        return value
++    }
++
++    private static func sliceMachO(_ fat: Data, cpuType: UInt32) throws -> Data {
++        guard fat.count >= 8, bigEndianUInt32(fat, at: 0) == fatMagic else {
++            throw AnisetteError.macCoreADIInvalid(
++                "CoreADI framework is not a universal Mach-O binary"
++            )
++        }
++        let count = bigEndianUInt32(fat, at: 4)
++        for index in 0..<Int(count) {
++            let entry = 8 + index * 20
++            guard entry + 20 <= fat.count else { break }
++            guard bigEndianUInt32(fat, at: entry) == cpuType else { continue }
++
++            let offset = Int(bigEndianUInt32(fat, at: entry + 8))
++            let size = Int(bigEndianUInt32(fat, at: entry + 12))
++            guard offset >= 0,
++                  size >= 0,
++                  offset <= fat.count,
++                  size <= fat.count - offset else {
++                throw AnisetteError.macCoreADIInvalid(
++                    "CoreADI x86_64 slice lies outside the framework file"
++                )
++            }
++            return Data(fat[offset..<(offset + size)])
++        }
++        throw AnisetteError.macCoreADIInvalid(
++            "CoreADI framework contains no x86_64 slice"
++        )
++    }
++
++    private static func bigEndianUInt32(_ data: Data, at offset: Int) -> UInt32 {
++        (UInt32(data[offset]) << 24)
++            | (UInt32(data[offset + 1]) << 16)
++            | (UInt32(data[offset + 2]) << 8)
++            | UInt32(data[offset + 3])
++    }
++
++    static func sha256Hex(_ data: Data) -> String {
++        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
++    }
++}
+diff --git a/Sources/Anisette/MacODAProvider.swift b/Sources/Anisette/MacODAProvider.swift
+new file mode 100644
+index 0000000..37008e0
+--- /dev/null
++++ b/Sources/Anisette/MacODAProvider.swift
+@@ -0,0 +1,1090 @@
++//
++//  MacODAProvider.swift
++//  SideSign
++//
++//  On-device Anisette backed by Apple's own macOS x86_64 CoreADI running under Unicorn TCI.
++//
++
++import Foundation
++#if canImport(FoundationNetworking)
++import FoundationNetworking
++#endif
++import AnisetteKit
++
++protocol MacODAEngine: AnyObject, Sendable {
++    func setHostUUID(_ uuid: Data) throws
++    func storePut(name: String, data: Data) throws
++    func storeFiles() throws -> [(name: String, data: Data)]
++    func headers(dsID: Int64) throws -> MacCoreADIHeaders
++    func provisioningBegin(dsID: Int64, spim: Data) throws -> MacCoreADIProvisioningStart
++    func provisioningEnd(dsID: Int64, session: UInt32, ptm: Data, tk: Data) throws
++    func provisioningDestroy(session: UInt32) throws
++    func sync(dsID: Int64, sim: Data) throws -> MacCoreADISyncResult
++    func updateRouting(dsID: Int64, routing: UInt64) throws
++    func close()
++}
++
++extension MacCoreADI: MacODAEngine {}
++
++struct MacODAHTTPResponse: Sendable {
++    let data: Data
++    let statusCode: Int
++}
++
++typealias MacODATransport = @Sendable (URLRequest) async throws -> MacODAHTTPResponse
++typealias MacODALibraryLoader = @Sendable (URL) async throws -> Data
++typealias MacODAEngineFactory = @Sendable (Data, UInt64) throws -> any MacODAEngine
++
++private struct MacODAIdentity: Codable, Equatable, Sendable {
++    var deviceID: String
++    var localUserUUID: String
++    var hostUUID: String
++    var serial: String
++    var routing: UInt64
++    var provisionedAt: UInt64
++
++    enum CodingKeys: String, CodingKey {
++        case deviceID = "device_id"
++        case localUserUUID = "local_user_uuid"
++        case hostUUID = "host_uuid"
++        case serial
++        case routing
++        case provisionedAt = "provisioned_at"
++    }
++
++    static func generate() -> MacODAIdentity {
++        var generator = SystemRandomNumberGenerator()
++        let deviceSuffix = randomHex(bytes: 8, uppercase: true, using: &generator)
++        let localUser = randomHex(bytes: 16, uppercase: true, using: &generator)
++        let host = randomHex(bytes: 16, uppercase: false, using: &generator)
++        let alphabet = Array("0123456789ABCDEFGHJKLMNPQRSTUVWXYZ")
++        let serialSuffix = String(
++            (0..<9).map { _ in alphabet.randomElement(using: &generator)! }
++        )
++        return MacODAIdentity(
++            deviceID: "00006000-\(deviceSuffix)",
++            localUserUUID: localUser,
++            hostUUID: host,
++            serial: "C02\(serialSuffix)",
++            routing: 0,
++            provisionedAt: 0
++        )
++    }
++
++    func provisioned(routing: UInt64, atMillis: UInt64) -> MacODAIdentity {
++        var copy = self
++        copy.routing = routing
++        copy.provisionedAt = atMillis
++        return copy
++    }
++
++    private static func randomHex(
++        bytes: Int,
++        uppercase: Bool,
++        using generator: inout SystemRandomNumberGenerator
++    ) -> String {
++        let digits = Array(uppercase ? "0123456789ABCDEF" : "0123456789abcdef")
++        var output = ""
++        output.reserveCapacity(bytes * 2)
++        for _ in 0..<bytes {
++            let byte = UInt8.random(in: UInt8.min...UInt8.max, using: &generator)
++            output.append(digits[Int(byte >> 4)])
++            output.append(digits[Int(byte & 0x0F)])
++        }
++        return output
++    }
++}
++
++private enum MacProvisioningFailure: Error {
++    case alreadyProvisioned
++    case unauthorized(String)
++    case rateLimited(String)
++    case resyncRequired(String)
++    case pendingSession(String)
++    case failed(String)
++}
++
++private struct MacURLBag {
++    let start: URL
++    let finish: URL
++    let sync: URL?
++}
++
++public actor MacODAProvider {
++    public nonisolated let baseDirectory: URL
++
++    private nonisolated let rootDirectory: URL
++    private nonisolated let storeDirectory: URL
++    private nonisolated let libraryURL: URL
++    private nonisolated let identityURL: URL
++    private nonisolated let transport: MacODATransport
++    private nonisolated let libraryLoader: MacODALibraryLoader
++    private nonisolated let engineFactory: MacODAEngineFactory
++
++    private var inFlightFetch: Task<AnisetteData, Error>?
++    private var cachedURLBag: MacURLBag?
++
++    private static let dsID: Int64 = -2
++    private static let lookupURL = URL(
++        string: "https://gsa.apple.com/grandslam/GsService2/lookup"
++    )!
++    private static let clientInfo = AnisetteConstants.defaultClientInfo
++    private static let provisioningUserAgent = AnisetteConstants.defaultUserAgent
++    private static let startRequestBody =
++        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
++        + "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
++        + "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
++        + "<plist version=\"1.0\"><dict>"
++        + "<key>Header</key><dict/><key>Request</key><dict/>"
++        + "</dict></plist>"
++
++    private static let defaultTransport: MacODATransport = { request in
++        let (data, response) = try await URLSession.shared.data(for: request)
++        return MacODAHTTPResponse(
++            data: data,
++            statusCode: (response as? HTTPURLResponse)?.statusCode ?? -1
++        )
++    }
++
++    private static let defaultLibraryLoader: MacODALibraryLoader = { url in
++        try await MacCoreADIFetcher.ensureLibrary(at: url)
++    }
++
++    private static let defaultEngineFactory: MacODAEngineFactory = { image, offset in
++        try MacCoreADI(image: image, dispatchOffset: offset)
++    }
++
++    public init(baseDirectory: URL) {
++        self.init(
++            baseDirectory: baseDirectory,
++            transport: Self.defaultTransport,
++            libraryLoader: Self.defaultLibraryLoader,
++            engineFactory: Self.defaultEngineFactory
++        )
++    }
++
++    init(
++        baseDirectory: URL,
++        transport: @escaping MacODATransport,
++        libraryLoader: @escaping MacODALibraryLoader,
++        engineFactory: @escaping MacODAEngineFactory
++    ) {
++        self.baseDirectory = baseDirectory
++        let root = baseDirectory.appendingPathComponent("macadi", isDirectory: true)
++        self.rootDirectory = root
++        self.storeDirectory = root.appendingPathComponent("store", isDirectory: true)
++        self.libraryURL = root
++            .appendingPathComponent("libraries", isDirectory: true)
++            .appendingPathComponent(MacCoreADIFetcher.libraryFileName)
++        self.identityURL = root.appendingPathComponent("identity.json")
++        self.transport = transport
++        self.libraryLoader = libraryLoader
++        self.engineFactory = engineFactory
++    }
++
++    public nonisolated var librariesDirectory: URL {
++        rootDirectory.appendingPathComponent("libraries", isDirectory: true)
++    }
++
++    public nonisolated var provisioningDirectory: URL {
++        storeDirectory
++    }
++
++    public func isReady() async -> Bool {
++        guard let image = try? Data(contentsOf: libraryURL),
++              MacCoreADIFetcher.matchesExpectedLibrary(image),
++              let identity = try? loadStoredIdentity(),
++              identity.provisionedAt > 0,
++              let files = try? loadStoreFiles(),
++              !files.isEmpty else {
++            return false
++        }
++        return true
++    }
++
++    public func fetchAnisetteData() async throws -> AnisetteData {
++        if let active = inFlightFetch {
++            return try await active.value
++        }
++
++        let task = Task { try await self.performFetch() }
++        inFlightFetch = task
++        defer { inFlightFetch = nil }
++        return try await task.value
++    }
++
++    public func answerResync(simBase64: String) async throws -> AnisetteData {
++        let trimmed = simBase64.trimmingCharacters(in: .whitespacesAndNewlines)
++        guard let sim = Data(base64Encoded: trimmed), !sim.isEmpty else {
++            throw AnisetteError.macResyncFailed(
++                "Apple returned an invalid X-Apple-I-MD-DATA value"
++            )
++        }
++
++        let image = try await libraryLoader(libraryURL)
++        let identity = try loadStoredIdentity()
++        guard identity.provisionedAt > 0 else {
++            throw AnisetteError.macResyncFailed(
++                "The on-device Mac identity has not been provisioned"
++            )
++        }
++        let storedFiles = try loadStoreFiles()
++        guard !storedFiles.isEmpty else {
++            throw AnisetteError.macResyncFailed(
++                "The on-device CoreADI store is missing"
++            )
++        }
++        let engine = try openEngine(
++            image: image,
++            identity: identity,
++            storeFiles: storedFiles
++        )
++        defer { engine.close() }
++
++        let synced: MacCoreADISyncResult
++        do {
++            synced = try engine.sync(dsID: Self.dsID, sim: sim)
++        } catch {
++            throw AnisetteError.macResyncFailed(
++                "CoreADI Synchronize failed: \(error.localizedDescription)"
++            )
++        }
++
++        let bag: MacURLBag
++        do {
++            bag = try await loadURLBag(identity: identity)
++        } catch let failure as MacProvisioningFailure {
++            throw mapResyncFailure(failure)
++        }
++        guard let syncURL = bag.sync else {
++            throw AnisetteError.macResyncFailed(
++                "Apple URL bag did not contain midSyncMachine"
++            )
++        }
++
++        var syncRequest: [String: Any] = [
++            "srm": synced.srm.base64EncodedString(),
++            "X-Apple-I-MD-M": synced.machineID.base64EncodedString()
++        ]
++        if identity.routing != 0 {
++            syncRequest["X-Apple-I-MD-RINFO"] = NSNumber(value: identity.routing)
++        }
++        let bodyData = try PropertyListSerialization.data(
++            fromPropertyList: [
++                "Header": [String: Any](),
++                "Request": syncRequest
++            ],
++            format: .xml,
++            options: 0
++        )
++
++        var request = URLRequest(url: syncURL)
++        request.httpMethod = "POST"
++        request.httpBody = bodyData
++        request.cachePolicy = .reloadIgnoringLocalCacheData
++        request.timeoutInterval = 30
++        applyProvisioningHeaders(&request, identity: identity, includeClientTime: true)
++
++        let data: Data
++        do {
++            data = try await sendProvisioningRequest(
++                request,
++                endpoint: "Apple midSyncMachine"
++            )
++        } catch let failure as MacProvisioningFailure {
++            throw mapResyncFailure(failure)
++        }
++
++        let response = try responseDictionary(from: data, endpoint: "midSyncMachine")
++        guard let status = response["Status"] as? [String: Any] else {
++            throw AnisetteError.macResyncFailed(
++                "midSyncMachine response did not contain Status"
++            )
++        }
++        guard let ec = intValue(status["ec"]) else {
++            throw AnisetteError.macResyncFailed(
++                "midSyncMachine response did not contain a numeric Status.ec"
++            )
++        }
++        guard ec == 0 else {
++            let em = status["em"] as? String ?? "unknown error"
++            throw AnisetteError.macResyncFailed(
++                "Apple rejected resync (ec \(ec): \(em))"
++            )
++        }
++
++        let newRouting = response["X-Apple-I-MD-RINFO"].flatMap(uint64Value)
++        if let newRouting {
++            do {
++                try engine.updateRouting(dsID: Self.dsID, routing: newRouting)
++            } catch {
++                throw AnisetteError.macResyncFailed(
++                    "CoreADI SetIDMSRouting failed: \(error.localizedDescription)"
++                )
++            }
++        }
++
++        let headers: MacCoreADIHeaders
++        do {
++            headers = try engine.headers(dsID: Self.dsID)
++        } catch {
++            throw AnisetteError.macResyncFailed(
++                "CoreADI could not generate headers after resync: \(error.localizedDescription)"
++            )
++        }
++
++        let updatedFiles = try engine.storeFiles()
++        try saveStoreFiles(updatedFiles)
++
++        var updatedIdentity = identity
++        if let newRouting {
++            updatedIdentity.routing = newRouting
++        }
++        if updatedIdentity.routing != headers.routing {
++            updatedIdentity.routing = headers.routing
++        }
++        try saveIdentity(updatedIdentity)
++
++        return makeAnisetteData(headers: headers, identity: updatedIdentity)
++    }
++
++    private func performFetch() async throws -> AnisetteData {
++        let image = try await libraryLoader(libraryURL)
++        let identity = try loadOrCreateIdentity()
++
++        if let existing = try generateHeaders(image: image, identity: identity) {
++            return makeAnisetteData(headers: existing.headers, identity: existing.identity)
++        }
++
++        do {
++            let provisioned: MacODAIdentity
++            if identity.provisionedAt > 0 {
++                debugLog("[MacODAProvider] Provisioned CoreADI store is missing or unreadable; generating a fresh Mac identity")
++                let fresh = try replaceWithFreshIdentity()
++                provisioned = try await provisionWithRecovery(image: image, identity: fresh)
++            } else {
++                provisioned = try await provisionWithRecovery(image: image, identity: identity)
++            }
++            return try await generateHeadersAfterProvisioning(image: image, identity: provisioned)
++        } catch let failure as MacProvisioningFailure {
++            throw mapProvisioningFailure(failure)
++        }
++    }
++
++    private func replaceWithFreshIdentity() throws -> MacODAIdentity {
++        try clearStore()
++        let identity = MacODAIdentity.generate()
++        try saveIdentity(identity)
++        debugLog("[MacODAProvider] Generated a fresh on-device Mac identity")
++        return identity
++    }
++
++    private func provisionWithRecovery(
++        image: Data,
++        identity: MacODAIdentity
++    ) async throws -> MacODAIdentity {
++        var current = identity
++        var retriedAlreadyProvisioned = false
++        var retriedUnauthorized = false
++        var retriedPendingSession = false
++
++        while true {
++            do {
++                return try await provisionOnce(image: image, identity: current)
++            } catch MacProvisioningFailure.alreadyProvisioned {
++                guard !retriedAlreadyProvisioned else {
++                    throw MacProvisioningFailure.alreadyProvisioned
++                }
++                retriedAlreadyProvisioned = true
++                debugLog("[MacODAProvider] Apple reports this device id was already provisioned; generating a fresh Mac identity")
++                current = try replaceWithFreshIdentity()
++            } catch MacProvisioningFailure.unauthorized(let reason) {
++                guard !retriedUnauthorized else {
++                    throw MacProvisioningFailure.unauthorized(reason)
++                }
++                retriedUnauthorized = true
++                debugLog("[MacODAProvider] Apple rejected provisioning with HTTP 401 (\(reason)); discarding this identity and retrying once with a fresh Mac identity")
++                cachedURLBag = nil
++                current = try replaceWithFreshIdentity()
++            } catch let error as AnisetteKit.AnisetteError where Self.isPendingSessionError(error) {
++                guard !retriedPendingSession else {
++                    throw MacProvisioningFailure.pendingSession(error.localizedDescription)
++                }
++                retriedPendingSession = true
++                debugLog("[MacODAProvider] CoreADI reported a pending provisioning session (-45063); discarding this identity and retrying once with a fresh Mac identity")
++                current = try replaceWithFreshIdentity()
++            } catch let failure as MacProvisioningFailure {
++                throw failure
++            }
++        }
++    }
++
++    private func generateHeadersAfterProvisioning(
++        image: Data,
++        identity: MacODAIdentity
++    ) async throws -> AnisetteData {
++        guard let generated = try generateHeaders(image: image, identity: identity) else {
++            throw AnisetteError.macProvisioningFailed(
++                "CoreADI accepted provisioning but still reports the machine as not provisioned"
++            )
++        }
++        return makeAnisetteData(headers: generated.headers, identity: generated.identity)
++    }
++
++    private func generateHeaders(
++        image: Data,
++        identity: MacODAIdentity
++    ) throws -> (headers: MacCoreADIHeaders, identity: MacODAIdentity)? {
++        let storedFiles = try loadStoreFiles()
++        let engine = try openEngine(
++            image: image,
++            identity: identity,
++            storeFiles: storedFiles
++        )
++        defer { engine.close() }
++
++        do {
++            let headers = try engine.headers(dsID: Self.dsID)
++            let updatedFiles = try engine.storeFiles()
++            try saveStoreFiles(updatedFiles)
++
++            var updatedIdentity = identity
++            var identityChanged = false
++            if updatedIdentity.routing != headers.routing {
++                updatedIdentity.routing = headers.routing
++                identityChanged = true
++            }
++            if updatedIdentity.provisionedAt == 0 {
++                updatedIdentity.provisionedAt = Self.nowMillis()
++                identityChanged = true
++            }
++            if identityChanged {
++                try saveIdentity(updatedIdentity)
++            }
++            return (headers, updatedIdentity)
++        } catch AnisetteKit.AnisetteError.macCoreADINotProvisioned {
++            return nil
++        }
++    }
++
++    private func provisionOnce(
++        image: Data,
++        identity: MacODAIdentity
++    ) async throws -> MacODAIdentity {
++        let existingStore = try loadStoreFiles()
++        let engine = try openEngine(
++            image: image,
++            identity: identity,
++            storeFiles: existingStore
++        )
++        defer { engine.close() }
++        var pendingSession: UInt32?
++
++        do {
++            let endpoints = try await loadURLBag(identity: identity)
++            let spim = try await fetchSPIM(
++                identity: identity,
++                startURL: endpoints.start
++            )
++            let started: MacCoreADIProvisioningStart
++            do {
++                started = try engine.provisioningBegin(
++                    dsID: Self.dsID,
++                    spim: spim
++                )
++            } catch AnisetteKit.AnisetteError.macCoreADIAlreadyProvisioned {
++                throw MacProvisioningFailure.alreadyProvisioned
++            }
++            pendingSession = started.session
++
++            let grant = try await fetchPTMTK(
++                identity: identity,
++                finishURL: endpoints.finish,
++                cpim: started.cpim
++            )
++            try engine.provisioningEnd(
++                dsID: Self.dsID,
++                session: started.session,
++                ptm: grant.ptm,
++                tk: grant.tk
++            )
++            pendingSession = nil
++
++            // Persist the store as soon as ProvisioningEnd succeeds. A later routing failure
++            // must not destroy a session that has already ended.
++            let filesAfterEnd = try engine.storeFiles()
++            try saveStoreFiles(filesAfterEnd)
++
++            do {
++                try engine.updateRouting(dsID: Self.dsID, routing: grant.routing)
++            } catch {
++                throw MacProvisioningFailure.failed(
++                    "CoreADI SetIDMSRouting failed: \(error.localizedDescription)"
++                )
++            }
++            let files = try engine.storeFiles()
++            try saveStoreFiles(files)
++
++            let completed = identity.provisioned(
++                routing: grant.routing,
++                atMillis: Self.nowMillis()
++            )
++            try saveIdentity(completed)
++            debugLog("[MacODAProvider] Provisioning completed with Apple CoreADI")
++            return completed
++        } catch {
++            if let session = pendingSession {
++                try? engine.provisioningDestroy(session: session)
++            }
++            throw error
++        }
++    }
++
++    private func openEngine(
++        image: Data,
++        identity: MacODAIdentity,
++        storeFiles: [(name: String, data: Data)]
++    ) throws -> any MacODAEngine {
++        guard let hostUUID = dataFromHex(identity.hostUUID), hostUUID.count == 16 else {
++            throw AnisetteError.macIdentityInvalid("host_uuid is not valid hex")
++        }
++        let engine = try engineFactory(image, MacCoreADIFetcher.dispatchOffset)
++        do {
++            try engine.setHostUUID(hostUUID)
++            for file in storeFiles {
++                guard file.name != "adi.pb",
++                      !file.name.hasSuffix(".partial") else {
++                    continue
++                }
++                try engine.storePut(name: file.name, data: file.data)
++            }
++            return engine
++        } catch {
++            engine.close()
++            throw error
++        }
++    }
++
++    private func makeAnisetteData(
++        headers: MacCoreADIHeaders,
++        identity: MacODAIdentity
++    ) -> AnisetteData {
++        let localUserBytes = Data(identity.localUserUUID.utf8)
++        return AnisetteData(
++            machineID: headers.machineID.base64EncodedString(),
++            oneTimePassword: headers.oneTimePassword.base64EncodedString(),
++            localUserID: localUserBytes.base64EncodedString(),
++            routingInfo: String(headers.routing),
++            deviceID: identity.deviceID,
++            serialNumber: identity.serial,
++            clientInfo: Self.clientInfo,
++            userAgent: Self.provisioningUserAgent,
++            clientTime: Self.utcTimestamp(Date()),
++            locale: "en_US",
++            timeZone: "UTC"
++        )
++    }
++
++    // MARK: - Apple provisioning service
++
++    private func loadURLBag(
++        identity: MacODAIdentity
++    ) async throws -> MacURLBag {
++        if let cachedURLBag {
++            return cachedURLBag
++        }
++
++        var request = URLRequest(url: Self.lookupURL)
++        request.httpMethod = "GET"
++        request.cachePolicy = .reloadIgnoringLocalCacheData
++        request.timeoutInterval = 30
++        applyProvisioningHeaders(&request, identity: identity, includeClientTime: false)
++
++        let data = try await sendProvisioningRequest(request, endpoint: "Apple lookup")
++        guard let plist = try? PropertyListSerialization.propertyList(
++            from: data,
++            options: [],
++            format: nil
++        ) as? [String: Any],
++              let urls = plist["urls"] as? [String: Any],
++              let startString = urls["midStartProvisioning"] as? String,
++              let finishString = urls["midFinishProvisioning"] as? String,
++              let start = URL(string: startString, relativeTo: Self.lookupURL)?.absoluteURL,
++              let finish = URL(string: finishString, relativeTo: Self.lookupURL)?.absoluteURL else {
++            throw MacProvisioningFailure.failed(
++                "Apple URL bag did not contain both provisioning endpoints"
++            )
++        }
++        let sync = (urls["midSyncMachine"] as? String)
++            .flatMap { URL(string: $0, relativeTo: Self.lookupURL)?.absoluteURL }
++        let bag = MacURLBag(start: start, finish: finish, sync: sync)
++        cachedURLBag = bag
++        return bag
++    }
++
++    private func fetchSPIM(
++        identity: MacODAIdentity,
++        startURL: URL
++    ) async throws -> Data {
++        var request = URLRequest(url: startURL)
++        request.httpMethod = "POST"
++        request.httpBody = Data(Self.startRequestBody.utf8)
++        request.cachePolicy = .reloadIgnoringLocalCacheData
++        request.timeoutInterval = 30
++        applyProvisioningHeaders(&request, identity: identity, includeClientTime: true)
++
++        let data = try await sendProvisioningRequest(
++            request,
++            endpoint: "Apple midStartProvisioning"
++        )
++        let response = try responseDictionary(from: data, endpoint: "midStartProvisioning")
++        guard let spimString = response["spim"] as? String,
++              let spim = Data(
++                base64Encoded: spimString.trimmingCharacters(in: .whitespacesAndNewlines)
++              ),
++              !spim.isEmpty else {
++            throw MacProvisioningFailure.failed(
++                "midStartProvisioning response contained no usable spim"
++            )
++        }
++        return spim
++    }
++
++    private func fetchPTMTK(
++        identity: MacODAIdentity,
++        finishURL: URL,
++        cpim: Data
++    ) async throws -> (ptm: Data, tk: Data, routing: UInt64) {
++        let body =
++            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
++            + "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
++            + "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
++            + "<plist version=\"1.0\"><dict>"
++            + "<key>Header</key><dict/>"
++            + "<key>Request</key><dict><key>cpim</key><string>"
++            + cpim.base64EncodedString()
++            + "</string></dict></dict></plist>"
++
++        var request = URLRequest(url: finishURL)
++        request.httpMethod = "POST"
++        request.httpBody = Data(body.utf8)
++        request.cachePolicy = .reloadIgnoringLocalCacheData
++        request.timeoutInterval = 30
++        applyProvisioningHeaders(&request, identity: identity, includeClientTime: true)
++
++        let data = try await sendProvisioningRequest(
++            request,
++            endpoint: "Apple midFinishProvisioning"
++        )
++        let response = try responseDictionary(from: data, endpoint: "midFinishProvisioning")
++        guard let ptmString = response["ptm"] as? String,
++              let tkString = response["tk"] as? String,
++              let ptm = Data(
++                base64Encoded: ptmString.trimmingCharacters(in: .whitespacesAndNewlines)
++              ),
++              let tk = Data(
++                base64Encoded: tkString.trimmingCharacters(in: .whitespacesAndNewlines)
++              ),
++              !ptm.isEmpty,
++              !tk.isEmpty else {
++            throw MacProvisioningFailure.failed(
++                "midFinishProvisioning response contained no usable ptm/tk"
++            )
++        }
++
++        let routing: UInt64
++        if let rawRouting = response["X-Apple-I-MD-RINFO"] {
++            guard let parsed = uint64Value(rawRouting) else {
++                throw MacProvisioningFailure.failed(
++                    "midFinishProvisioning returned a non-numeric X-Apple-I-MD-RINFO"
++                )
++            }
++            routing = parsed
++        } else {
++            routing = 0
++        }
++        return (ptm, tk, routing)
++    }
++
++    private func applyProvisioningHeaders(
++        _ request: inout URLRequest,
++        identity: MacODAIdentity,
++        includeClientTime: Bool
++    ) {
++        request.setValue(Self.provisioningUserAgent, forHTTPHeaderField: "User-Agent")
++        request.setValue(
++            "application/x-www-form-urlencoded",
++            forHTTPHeaderField: "Content-Type"
++        )
++        request.setValue("keep-alive", forHTTPHeaderField: "Connection")
++        request.setValue("*/*", forHTTPHeaderField: "Accept")
++        request.setValue(identity.deviceID, forHTTPHeaderField: "X-Mme-Device-Id")
++        request.setValue(Self.clientInfo, forHTTPHeaderField: "X-MMe-Client-Info")
++        request.setValue(identity.localUserUUID, forHTTPHeaderField: "X-Apple-I-MD-LU")
++        request.setValue("Setup", forHTTPHeaderField: "X-Apple-Client-App-Name")
++        request.setValue(identity.serial, forHTTPHeaderField: "X-Apple-I-SRL-NO")
++        if includeClientTime {
++            request.setValue(
++                Self.utcTimestamp(Date()),
++                forHTTPHeaderField: "X-Apple-I-Client-Time"
++            )
++        }
++    }
++
++    private func sendProvisioningRequest(
++        _ request: URLRequest,
++        endpoint: String
++    ) async throws -> Data {
++        let response: MacODAHTTPResponse
++        do {
++            response = try await transport(request)
++        } catch {
++            throw MacProvisioningFailure.failed(
++                "\(endpoint) failed: \(error.localizedDescription)"
++            )
++        }
++
++        let status = response.statusCode
++        let appleCode = appleStatusErrorCode(from: response.data)
++        let detail = appleCode.map { " (ec \($0))" } ?? ""
++        if status == 433 || appleCode == -29002 {
++            throw MacProvisioningFailure.alreadyProvisioned
++        }
++        if status == 429 {
++            throw MacProvisioningFailure.rateLimited(
++                "\(endpoint) returned HTTP 429\(detail)"
++            )
++        }
++        if status == 401 {
++            throw MacProvisioningFailure.unauthorized(
++                "\(endpoint) returned HTTP 401\(detail)"
++            )
++        }
++        if status == 434 || appleCode == -22421 {
++            throw MacProvisioningFailure.resyncRequired(
++                "\(endpoint) returned HTTP \(status)\(detail)"
++            )
++        }
++        guard status == 200 else {
++            throw MacProvisioningFailure.failed(
++                "\(endpoint) returned HTTP \(status)\(detail)"
++            )
++        }
++        return response.data
++    }
++
++    private func responseDictionary(
++        from data: Data,
++        endpoint: String
++    ) throws -> [String: Any] {
++        let plist: Any
++        do {
++            plist = try PropertyListSerialization.propertyList(
++                from: data,
++                options: [],
++                format: nil
++            )
++        } catch {
++            throw MacProvisioningFailure.failed(
++                "\(endpoint) returned an unreadable plist: \(error.localizedDescription)"
++            )
++        }
++        guard let root = plist as? [String: Any],
++              let response = root["Response"] as? [String: Any] else {
++            throw MacProvisioningFailure.failed(
++                "\(endpoint) response did not contain a Response dictionary"
++            )
++        }
++        return response
++    }
++
++    private func appleStatusErrorCode(from data: Data) -> Int? {
++        guard let root = try? PropertyListSerialization.propertyList(
++            from: data,
++            options: [],
++            format: nil
++        ) as? [String: Any],
++              let response = root["Response"] as? [String: Any],
++              let status = response["Status"] as? [String: Any],
++              let raw = status["ec"] else {
++            return nil
++        }
++        if let number = raw as? NSNumber {
++            return number.intValue
++        }
++        if let integer = raw as? Int {
++            return integer
++        }
++        if let string = raw as? String {
++            return Int(string)
++        }
++        return nil
++    }
++
++    private func uint64Value(_ raw: Any) -> UInt64? {
++        if let number = raw as? NSNumber {
++            guard number.int64Value >= 0 else { return nil }
++            return number.uint64Value
++        }
++        if let integer = raw as? UInt64 {
++            return integer
++        }
++        if let integer = raw as? Int, integer >= 0 {
++            return UInt64(integer)
++        }
++        if let string = raw as? String {
++            return UInt64(string.trimmingCharacters(in: .whitespacesAndNewlines))
++        }
++        return nil
++    }
++
++    private func intValue(_ raw: Any?) -> Int? {
++        if let number = raw as? NSNumber { return number.intValue }
++        if let integer = raw as? Int { return integer }
++        if let string = raw as? String {
++            return Int(string.trimmingCharacters(in: .whitespacesAndNewlines))
++        }
++        return nil
++    }
++
++    private func mapProvisioningFailure(_ failure: MacProvisioningFailure) -> Error {
++        switch failure {
++        case .alreadyProvisioned:
++            return AnisetteError.macProvisioningFailed(
++                "Apple reports this machine is already provisioned (HTTP 433 / -29002)"
++            )
++        case .unauthorized(let reason):
++            return AnisetteError.macProvisioningFailed(
++                "Apple rejected provisioning credentials (\(reason))"
++            )
++        case .rateLimited(let reason):
++            return AnisetteError.macProvisioningFailed(
++                "Apple rate-limited provisioning (\(reason)); wait before retrying"
++            )
++        case .resyncRequired(let reason):
++            return AnisetteError.macProvisioningFailed(
++                "Apple requested anisette resync during provisioning (\(reason))"
++            )
++        case .pendingSession(let reason):
++            return AnisetteError.macProvisioningFailed(
++                "CoreADI still has a pending provisioning session (\(reason))"
++            )
++        case .failed(let reason):
++            return AnisetteError.macProvisioningFailed(reason)
++        }
++    }
++
++    private func mapResyncFailure(_ failure: MacProvisioningFailure) -> Error {
++        switch failure {
++        case .alreadyProvisioned:
++            return AnisetteError.macResyncFailed(
++                "Apple rejected resync because this machine is already provisioned (HTTP 433 / -29002)"
++            )
++        case .unauthorized(let reason):
++            return AnisetteError.macResyncFailed(
++                "Apple rejected resync credentials (\(reason))"
++            )
++        case .rateLimited(let reason):
++            return AnisetteError.macResyncFailed(
++                "Apple rate-limited resync (\(reason)); wait before retrying"
++            )
++        case .resyncRequired(let reason):
++            return AnisetteError.macResyncFailed(
++                "Apple still requires anisette resync after one attempt (\(reason))"
++            )
++        case .pendingSession(let reason):
++            return AnisetteError.macResyncFailed(
++                "CoreADI has a pending provisioning session during resync (\(reason))"
++            )
++        case .failed(let reason):
++            return AnisetteError.macResyncFailed(reason)
++        }
++    }
++
++    private static func isPendingSessionError(_ error: Error) -> Bool {
++        guard case AnisetteKit.AnisetteError.adiError(let code, _) = error else {
++            return false
++        }
++        return code == -45063
++    }
++
++    // MARK: - Identity and store persistence
++
++    private func loadOrCreateIdentity() throws -> MacODAIdentity {
++        if FileManager.default.fileExists(atPath: identityURL.path) {
++            return try loadStoredIdentity()
++        }
++
++        // Without the identity we cannot know which host UUID owns any leftover virtual store.
++        try clearStore()
++        let identity = MacODAIdentity.generate()
++        try saveIdentity(identity)
++        debugLog("[MacODAProvider] Created a new on-device Mac identity")
++        return identity
++    }
++
++    private func loadStoredIdentity() throws -> MacODAIdentity {
++        let data: Data
++        do {
++            data = try Data(contentsOf: identityURL)
++        } catch {
++            throw AnisetteError.macIdentityInvalid(
++                "Could not read identity.json: \(error.localizedDescription)"
++            )
++        }
++
++        let identity: MacODAIdentity
++        do {
++            identity = try JSONDecoder().decode(MacODAIdentity.self, from: data)
++        } catch {
++            throw AnisetteError.macIdentityInvalid(
++                "identity.json is malformed: \(error.localizedDescription)"
++            )
++        }
++        try validate(identity)
++        return identity
++    }
++
++    private func validate(_ identity: MacODAIdentity) throws {
++        let deviceSuffix = identity.deviceID.hasPrefix("00006000-")
++            ? String(identity.deviceID.dropFirst(9))
++            : ""
++        guard deviceSuffix.count == 16, isHex(deviceSuffix) else {
++            throw AnisetteError.macIdentityInvalid("device_id has an unexpected shape")
++        }
++        guard identity.localUserUUID.count == 32, isHex(identity.localUserUUID) else {
++            throw AnisetteError.macIdentityInvalid("local_user_uuid is not 32 hex characters")
++        }
++        guard identity.hostUUID.count == 32, isHex(identity.hostUUID) else {
++            throw AnisetteError.macIdentityInvalid("host_uuid is not 32 hex characters")
++        }
++        guard identity.serial.count == 12, identity.serial.hasPrefix("C02") else {
++            throw AnisetteError.macIdentityInvalid("serial has an unexpected shape")
++        }
++    }
++
++    private func saveIdentity(_ identity: MacODAIdentity) throws {
++        let encoder = JSONEncoder()
++        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
++        let data = try encoder.encode(identity)
++        try MacODAStorage.writeAtomic(data, to: identityURL)
++    }
++
++    private func loadStoreFiles() throws -> [(name: String, data: Data)] {
++        let fileManager = FileManager.default
++        guard fileManager.fileExists(atPath: storeDirectory.path) else {
++            return []
++        }
++
++        let urls = try fileManager.contentsOfDirectory(
++            at: storeDirectory,
++            includingPropertiesForKeys: [.isRegularFileKey],
++            options: []
++        )
++        var files: [(name: String, data: Data)] = []
++        for url in urls {
++            let name = url.lastPathComponent
++            guard name != "adi.pb",
++                  !name.hasSuffix(".partial"),
++                  isSafeStoreFilename(name) else {
++                continue
++            }
++            let values = try url.resourceValues(forKeys: [.isRegularFileKey])
++            guard values.isRegularFile == true else { continue }
++            files.append((name, try Data(contentsOf: url)))
++        }
++        return files.sorted { $0.name < $1.name }
++    }
++
++    private func saveStoreFiles(_ files: [(name: String, data: Data)]) throws {
++        var hasRealFile = false
++        for file in files {
++            guard file.name != "adi.pb",
++                  !file.name.hasSuffix(".partial"),
++                  isSafeStoreFilename(file.name) else {
++                continue
++            }
++            try MacODAStorage.writeAtomic(
++                file.data,
++                to: storeDirectory.appendingPathComponent(file.name)
++            )
++            if !file.data.isEmpty {
++                hasRealFile = true
++            }
++        }
++        guard hasRealFile else {
++            throw AnisetteError.macProvisioningFailed(
++                "CoreADI produced no persistent provisioning files"
++            )
++        }
++    }
++
++    private func clearStore() throws {
++        let fileManager = FileManager.default
++        if fileManager.fileExists(atPath: storeDirectory.path) {
++            try fileManager.removeItem(at: storeDirectory)
++        }
++        try fileManager.createDirectory(
++            at: storeDirectory,
++            withIntermediateDirectories: true
++        )
++    }
++
++    public func resetProvisioningState() throws {
++        let fileManager = FileManager.default
++        let partialIdentity = URL(fileURLWithPath: identityURL.path + ".partial")
++        if fileManager.fileExists(atPath: identityURL.path) {
++            try fileManager.removeItem(at: identityURL)
++        }
++        if fileManager.fileExists(atPath: partialIdentity.path) {
++            try fileManager.removeItem(at: partialIdentity)
++        }
++        try clearStore()
++        cachedURLBag = nil
++        debugLog("[MacODAProvider] Reset macOS CoreADI identity and store")
++    }
++
++    private func isSafeStoreFilename(_ name: String) -> Bool {
++        !name.isEmpty
++            && name != "."
++            && name != ".."
++            && !name.contains("/")
++            && !name.contains("\\")
++            && !name.contains("\0")
++    }
++
++    // MARK: - Utilities
++
++    private func dataFromHex(_ string: String) -> Data? {
++        guard string.count.isMultiple(of: 2) else { return nil }
++        var data = Data()
++        data.reserveCapacity(string.count / 2)
++        var index = string.startIndex
++        while index < string.endIndex {
++            let next = string.index(index, offsetBy: 2)
++            guard let byte = UInt8(string[index..<next], radix: 16) else {
++                return nil
++            }
++            data.append(byte)
++            index = next
++        }
++        return data
++    }
++
++    private func isHex(_ string: String) -> Bool {
++        !string.isEmpty && string.allSatisfy { $0.isHexDigit }
++    }
++
++    private static func nowMillis() -> UInt64 {
++        UInt64(Date().timeIntervalSince1970 * 1000)
++    }
++
++    private static func utcTimestamp(_ date: Date) -> String {
++        let formatter = DateFormatter()
++        formatter.locale = Locale(identifier: "en_US_POSIX")
++        formatter.calendar = Calendar(identifier: .gregorian)
++        formatter.timeZone = TimeZone(secondsFromGMT: 0)
++        formatter.dateFormat = "yyyy-MM-dd'T'HH:mm:ss'Z'"
++        return formatter.string(from: date)
++    }
++}
+diff --git a/Sources/Anisette/MacODAStorage.swift b/Sources/Anisette/MacODAStorage.swift
+new file mode 100644
+index 0000000..31c6f91
+--- /dev/null
++++ b/Sources/Anisette/MacODAStorage.swift
+@@ -0,0 +1,53 @@
++//
++//  MacODAStorage.swift
++//  SideSign
++//
++//  Atomic file replacement shared by the macOS CoreADI downloader and its persisted state.
++//
++
++import Foundation
++#if canImport(Darwin)
++import Darwin
++#elseif canImport(Glibc)
++import Glibc
++#endif
++
++enum MacODAStorage {
++    static func writeAtomic(_ data: Data, to target: URL) throws {
++        let fileManager = FileManager.default
++        let directory = target.deletingLastPathComponent()
++        try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
++
++        let partial = URL(fileURLWithPath: target.path + ".partial")
++        if fileManager.fileExists(atPath: partial.path) {
++            try? fileManager.removeItem(at: partial)
++        }
++        try data.write(to: partial, options: [])
++
++        #if canImport(Darwin) || canImport(Glibc)
++        let result = partial.withUnsafeFileSystemRepresentation { oldPath in
++            target.withUnsafeFileSystemRepresentation { newPath in
++                guard let oldPath, let newPath else { return Int32(-1) }
++                return rename(oldPath, newPath)
++            }
++        }
++        guard result == 0 else {
++            let code = errno
++            try? fileManager.removeItem(at: partial)
++            throw NSError(
++                domain: NSPOSIXErrorDomain,
++                code: Int(code),
++                userInfo: [
++                    NSLocalizedDescriptionKey:
++                        "Atomic replace failed for \(target.lastPathComponent) (errno \(code))"
++                ]
++            )
++        }
++        #else
++        if fileManager.fileExists(atPath: target.path) {
++            try fileManager.removeItem(at: target)
++        }
++        try fileManager.moveItem(at: partial, to: target)
++        #endif
++    }
++}
+diff --git a/Sources/DeveloperPortal/AnisetteResync.swift b/Sources/DeveloperPortal/AnisetteResync.swift
+new file mode 100644
+index 0000000..a75c9d4
+--- /dev/null
++++ b/Sources/DeveloperPortal/AnisetteResync.swift
+@@ -0,0 +1,111 @@
++//
++//  AnisetteResync.swift
++//  SideSign
++//
++//  Shared handling for Apple's hsc 434 / ec -22421 anisette resync challenge.
++//
++
++import Foundation
++
++extension DeveloperPortal {
++    func resyncSIM(from data: Data, response: URLResponse) -> String? {
++        let statusCode = (response as? HTTPURLResponse)?.safeStatusCode ?? 0
++        let parsed = parsePlistOrJSON(data)
++        let responseDictionary = (parsed?["Response"] as? [String: any Sendable]) ?? parsed
++        let status = responseDictionary?["Status"] as? [String: any Sendable]
++        let hsc = intValue(status?["hsc"])
++        let ec = intValue(status?["ec"])
++        let wantsResync = statusCode == 434
++            || hsc == 434
++            || ec == -22421
++        guard wantsResync else { return nil }
++        return extractSIM(from: status, response: response)
++    }
++
++    func extractSIM(
++        from status: [String: any Sendable]?,
++        response: URLResponse?
++    ) -> String? {
++        if let raw = status?["X-Apple-I-MD-DATA"] as? String {
++            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
++            if !trimmed.isEmpty { return trimmed }
++        }
++        if let raw = status?["X-Apple-I-MD-DATA"] as? Data, !raw.isEmpty {
++            return raw.base64EncodedString()
++        }
++        if let httpResponse = response as? HTTPURLResponse {
++            for (key, value) in httpResponse.allHeaderFields {
++                guard let key = key as? String,
++                      key.caseInsensitiveCompare("X-Apple-I-MD-DATA") == .orderedSame else {
++                    continue
++                }
++                let string = (value as? String) ?? "\(value)"
++                let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
++                if !trimmed.isEmpty { return trimmed }
++            }
++        }
++        return nil
++    }
++
++    func intValue(_ raw: Any?) -> Int? {
++        if let number = raw as? NSNumber { return number.intValue }
++        if let integer = raw as? Int { return integer }
++        if let string = raw as? String {
++            return Int(string.trimmingCharacters(in: .whitespacesAndNewlines))
++        }
++        return nil
++    }
++
++    func sendWithResync(
++        session apiSession: Session,
++        makeRequest: (Session) -> URLRequest
++    ) async throws -> (data: Data, response: URLResponse, session: Session) {
++        var currentSession = apiSession
++        var didResync = false
++
++        while true {
++            let request = makeRequest(currentSession)
++            let (data, response) = try await self.session.data(for: request)
++
++            let statusCode = (response as? HTTPURLResponse)?.safeStatusCode ?? 0
++            if statusCode == HTTPStatusCodes.tooManyRequests {
++                return (data, response, currentSession)
++            }
++
++            let parsed = parsePlistOrJSON(data)
++            let responseDictionary = (parsed?["Response"] as? [String: any Sendable]) ?? parsed
++            let status = responseDictionary?["Status"] as? [String: any Sendable]
++            let hsc = intValue(status?["hsc"])
++            let ec = intValue(status?["ec"])
++            let wantsResync = statusCode == HTTPStatusCodes.resyncRequired
++                || hsc == 434
++                || ec == -22421
++
++            if wantsResync {
++                guard !didResync else {
++                    throw ServerError.underlyingError(
++                        code: -22421,
++                        message: "Apple still requires anisette resync (hsc 434) after one retry"
++                    )
++                }
++                guard let sim = extractSIM(from: status, response: response) else {
++                    throw ServerError.underlyingError(
++                        code: -22421,
++                        message: "Apple requires anisette resync (hsc 434) but returned no X-Apple-I-MD-DATA"
++                    )
++                }
++                guard let handler = resyncHandler else {
++                    throw ServerError.underlyingError(
++                        code: -22421,
++                        message: "Apple requires anisette resync (hsc 434), but no resync handler is configured"
++                    )
++                }
++                currentSession.anisetteData = try await handler(sim)
++                didResync = true
++                continue
++            }
++
++            return (data, response, currentSession)
++        }
++    }
++}
+diff --git a/Tests/SideSignTests/MacODAProviderTests.swift b/Tests/SideSignTests/MacODAProviderTests.swift
+new file mode 100644
+index 0000000..ba99966
+--- /dev/null
++++ b/Tests/SideSignTests/MacODAProviderTests.swift
+@@ -0,0 +1,553 @@
++//
++//  MacODAProviderTests.swift
++//  SideSignTests
++//
++
++import Foundation
++import Testing
++import AnisetteKit
++@testable import SideSign
++
++private func plistData(_ object: Any) throws -> Data {
++    try PropertyListSerialization.data(
++        fromPropertyList: object,
++        format: .xml,
++        options: 0
++    )
++}
++
++private final class FakeTransport: @unchecked Sendable {
++    private let lock = NSLock()
++    private var recordedRequests: [URLRequest] = []
++    private var finishStatuses: [Int]
++    private var syncResponse: (status: Int, data: Data)
++    private var finishCount = 0
++    private var syncCount = 0
++
++    init(
++        finishStatuses: [Int] = [200],
++        syncResponse: (status: Int, data: Data)? = nil
++    ) throws {
++        self.finishStatuses = finishStatuses
++        self.syncResponse = try syncResponse ?? (
++            status: 200,
++            data: try plistData([
++                "Response": [
++                    "Status": ["ec": 0],
++                    "X-Apple-I-MD-RINFO": "17106176"
++                ]
++            ])
++        )
++    }
++
++    var requests: [URLRequest] {
++        lock.lock()
++        defer { lock.unlock() }
++        return recordedRequests
++    }
++
++    var finishRequestCount: Int {
++        lock.lock()
++        defer { lock.unlock() }
++        return finishCount
++    }
++
++    var syncRequestCount: Int {
++        lock.lock()
++        defer { lock.unlock() }
++        return syncCount
++    }
++
++    func setSyncResponse(status: Int, data: Data) {
++        lock.lock()
++        syncResponse = (status, data)
++        lock.unlock()
++    }
++
++    func send(_ request: URLRequest) async throws -> MacODAHTTPResponse {
++        locked { recordedRequests.append(request) }
++
++        let path = request.url?.path ?? ""
++        if path.hasSuffix("/lookup") {
++            return MacODAHTTPResponse(
++                data: try plistData([
++                    "urls": [
++                        "midStartProvisioning": "https://example.test/start",
++                        "midFinishProvisioning": "https://example.test/finish",
++                        "midSyncMachine": "https://example.test/sync"
++                    ]
++                ]),
++                statusCode: 200
++            )
++        }
++        if path.hasSuffix("/start") {
++            return MacODAHTTPResponse(
++                data: try plistData([
++                    "Response": [
++                        "spim": Data("spim".utf8).base64EncodedString()
++                    ]
++                ]),
++                statusCode: 200
++            )
++        }
++        if path.hasSuffix("/finish") {
++            let status = locked {
++                let status = finishStatuses[min(finishCount, finishStatuses.count - 1)]
++                finishCount += 1
++                return status
++            }
++            if status == 200 {
++                return MacODAHTTPResponse(
++                    data: try plistData([
++                        "Response": [
++                            "ptm": Data("ptm".utf8).base64EncodedString(),
++                            "tk": Data("tk".utf8).base64EncodedString(),
++                            "X-Apple-I-MD-RINFO": "17106176"
++                        ]
++                    ]),
++                    statusCode: 200
++                )
++            }
++            return MacODAHTTPResponse(
++                data: try plistData([
++                    "Response": [
++                        "Status": ["ec": -29003, "em": "unauthorized"]
++                    ]
++                ]),
++                statusCode: status
++            )
++        }
++        if path.hasSuffix("/sync") {
++            let response = locked {
++                syncCount += 1
++                return syncResponse
++            }
++            return MacODAHTTPResponse(data: response.data, statusCode: response.status)
++        }
++        return MacODAHTTPResponse(data: Data(), statusCode: 404)
++    }
++
++    private func locked<T>(_ body: () -> T) -> T {
++        lock.lock()
++        defer { lock.unlock() }
++        return body()
++    }
++}
++
++private final class FakeCoreADI: @unchecked Sendable {
++    private let lock = NSLock()
++    private var beginCalls = 0
++    private var endCalls = 0
++    private var destroyCalls = 0
++    private var updateRoutingCalls = 0
++    private var syncCalls = 0
++    private var closeCalls = 0
++    private var hostUUIDs: [Data] = []
++
++    var failFirstBeginWithPendingSession = false
++    var failUpdateRouting = false
++    var routing: UInt64 = 17106176
++
++    var beginCount: Int { locked { beginCalls } }
++    var endCount: Int { locked { endCalls } }
++    var destroyCount: Int { locked { destroyCalls } }
++    var updateRoutingCount: Int { locked { updateRoutingCalls } }
++    var syncCount: Int { locked { syncCalls } }
++    var closeCount: Int { locked { closeCalls } }
++    var recordedHostUUIDs: [Data] { locked { hostUUIDs } }
++
++    func makeEngine() -> FakeMacODAEngine {
++        FakeMacODAEngine(controller: self)
++    }
++
++    fileprivate func nextBegin() throws -> MacCoreADIProvisioningStart {
++        let call = locked { () -> Int in
++            beginCalls += 1
++            return beginCalls
++        }
++        if failFirstBeginWithPendingSession && call == 1 {
++            throw AnisetteKit.AnisetteError.adiError(
++                code: -45063,
++                description: "Pending ADI session (-45063)"
++            )
++        }
++        return MacCoreADIProvisioningStart(
++            cpim: Data("cpim-\(call)".utf8),
++            session: UInt32(call)
++        )
++    }
++
++    fileprivate func recordEnd() {
++        locked { endCalls += 1 }
++    }
++
++    fileprivate func recordDestroy() {
++        locked { destroyCalls += 1 }
++    }
++
++    fileprivate func recordUpdateRouting() throws {
++        locked { updateRoutingCalls += 1 }
++        if failUpdateRouting {
++            throw AnisetteKit.AnisetteError.macCoreADIError(reason: "routing failed")
++        }
++    }
++
++    fileprivate func recordSync() {
++        locked { syncCalls += 1 }
++    }
++
++    fileprivate func recordClose() {
++        locked { closeCalls += 1 }
++    }
++
++    fileprivate func recordHostUUID(_ uuid: Data) {
++        locked { hostUUIDs.append(uuid) }
++    }
++
++    private func locked<T>(_ body: () -> T) -> T {
++        lock.lock()
++        defer { lock.unlock() }
++        return body()
++    }
++}
++
++private final class FakeMacODAEngine: MacODAEngine, @unchecked Sendable {
++    private let controller: FakeCoreADI
++    private var store: [String: Data] = [:]
++    private var pendingSession: UInt32?
++
++    init(controller: FakeCoreADI) {
++        self.controller = controller
++    }
++
++    func setHostUUID(_ uuid: Data) throws {
++        controller.recordHostUUID(uuid)
++    }
++
++    func storePut(name: String, data: Data) throws {
++        store[name] = data
++    }
++
++    func storeFiles() throws -> [(name: String, data: Data)] {
++        store
++            .map { (name: $0.key, data: $0.value) }
++            .sorted { $0.name < $1.name }
++    }
++
++    func headers(dsID: Int64) throws -> MacCoreADIHeaders {
++        guard store["provisioned"] != nil else {
++            throw AnisetteKit.AnisetteError.macCoreADINotProvisioned
++        }
++        return MacCoreADIHeaders(
++            machineID: Data("mid".utf8),
++            oneTimePassword: Data("otp".utf8),
++            routing: controller.routing
++        )
++    }
++
++    func provisioningBegin(
++        dsID: Int64,
++        spim: Data
++    ) throws -> MacCoreADIProvisioningStart {
++        let started = try controller.nextBegin()
++        pendingSession = started.session
++        return started
++    }
++
++    func provisioningEnd(
++        dsID: Int64,
++        session: UInt32,
++        ptm: Data,
++        tk: Data
++    ) throws {
++        controller.recordEnd()
++        pendingSession = nil
++        store["provisioned"] = Data("yes".utf8)
++    }
++
++    func provisioningDestroy(session: UInt32) throws {
++        controller.recordDestroy()
++        if pendingSession == session {
++            pendingSession = nil
++        }
++    }
++
++    func sync(dsID: Int64, sim: Data) throws -> MacCoreADISyncResult {
++        controller.recordSync()
++        return MacCoreADISyncResult(
++            machineID: Data("mid".utf8),
++            srm: Data("srm".utf8)
++        )
++    }
++
++    func updateRouting(dsID: Int64, routing: UInt64) throws {
++        try controller.recordUpdateRouting()
++        controller.routing = routing
++    }
++
++    func close() {
++        controller.recordClose()
++    }
++}
++
++private func makeProvider(
++    baseDirectory: URL,
++    transport: FakeTransport,
++    coreADI: FakeCoreADI
++) -> MacODAProvider {
++    MacODAProvider(
++        baseDirectory: baseDirectory,
++        transport: { try await transport.send($0) },
++        libraryLoader: { _ in Data("fake-coreadi".utf8) },
++        engineFactory: { _, _ in coreADI.makeEngine() }
++    )
++}
++
++@Suite("MacODAProvider lifecycle")
++struct MacODAProviderTests {
++    @Test
++    func provisioningEndSuccessDoesNotDestroySessionWhenRoutingFails() async throws {
++        let directory = FileManager.default.temporaryDirectory
++            .appendingPathComponent("MacODATest-\(UUID().uuidString)")
++        defer { try? FileManager.default.removeItem(at: directory) }
++
++        let transport = try FakeTransport()
++        let coreADI = FakeCoreADI()
++        coreADI.failUpdateRouting = true
++        let provider = makeProvider(
++            baseDirectory: directory,
++            transport: transport,
++            coreADI: coreADI
++        )
++
++        do {
++            _ = try await provider.fetchAnisetteData()
++            Issue.record("Expected routing failure")
++        } catch {
++            #expect(error.localizedDescription.contains("SetIDMSRouting"))
++        }
++
++        #expect(coreADI.endCount == 1)
++        #expect(coreADI.updateRoutingCount == 1)
++        #expect(coreADI.destroyCount == 0)
++    }
++
++    @Test
++    func unauthorizedFinishDestroysPendingSessionAndRetriesOnceWithFreshIdentity() async throws {
++        let directory = FileManager.default.temporaryDirectory
++            .appendingPathComponent("MacODATest-\(UUID().uuidString)")
++        defer { try? FileManager.default.removeItem(at: directory) }
++
++        let transport = try FakeTransport(finishStatuses: [401, 200])
++        let coreADI = FakeCoreADI()
++        let provider = makeProvider(
++            baseDirectory: directory,
++            transport: transport,
++            coreADI: coreADI
++        )
++
++        let data = try await provider.fetchAnisetteData()
++
++        #expect(transport.finishRequestCount == 2)
++        #expect(coreADI.destroyCount == 1)
++        #expect(coreADI.endCount == 1)
++        #expect(data.clientInfo == AnisetteConstants.defaultClientInfo)
++        #expect(data.userAgent == AnisetteConstants.defaultUserAgent)
++        #expect(!data.clientInfo.contains("macOS;"))
++    }
++
++    @Test
++    func secondUnauthorizedStopsWithoutInfiniteRetry() async throws {
++        let directory = FileManager.default.temporaryDirectory
++            .appendingPathComponent("MacODATest-\(UUID().uuidString)")
++        defer { try? FileManager.default.removeItem(at: directory) }
++
++        let transport = try FakeTransport(finishStatuses: [401, 401])
++        let coreADI = FakeCoreADI()
++        let provider = makeProvider(
++            baseDirectory: directory,
++            transport: transport,
++            coreADI: coreADI
++        )
++
++        do {
++            _ = try await provider.fetchAnisetteData()
++            Issue.record("Expected second 401 to stop")
++        } catch {
++            #expect(error.localizedDescription.contains("HTTP 401"))
++        }
++
++        #expect(transport.finishRequestCount == 2)
++        #expect(coreADI.destroyCount == 2)
++    }
++
++    @Test
++    func rateLimitStopsImmediatelyAndDestroysPendingSession() async throws {
++        let directory = FileManager.default.temporaryDirectory
++            .appendingPathComponent("MacODATest-\(UUID().uuidString)")
++        defer { try? FileManager.default.removeItem(at: directory) }
++
++        let transport = try FakeTransport(finishStatuses: [429])
++        let coreADI = FakeCoreADI()
++        let provider = makeProvider(
++            baseDirectory: directory,
++            transport: transport,
++            coreADI: coreADI
++        )
++
++        do {
++            _ = try await provider.fetchAnisetteData()
++            Issue.record("Expected 429 to stop")
++        } catch {
++            #expect(error.localizedDescription.contains("HTTP 429"))
++        }
++
++        #expect(transport.finishRequestCount == 1)
++        #expect(coreADI.destroyCount == 1)
++    }
++
++    @Test
++    func pendingSessionErrorReplacesIdentityAndRetriesOnce() async throws {
++        let directory = FileManager.default.temporaryDirectory
++            .appendingPathComponent("MacODATest-\(UUID().uuidString)")
++        defer { try? FileManager.default.removeItem(at: directory) }
++
++        let transport = try FakeTransport()
++        let coreADI = FakeCoreADI()
++        coreADI.failFirstBeginWithPendingSession = true
++        let provider = makeProvider(
++            baseDirectory: directory,
++            transport: transport,
++            coreADI: coreADI
++        )
++
++        _ = try await provider.fetchAnisetteData()
++
++        #expect(coreADI.beginCount == 2)
++        #expect(coreADI.destroyCount == 0)
++        #expect(coreADI.endCount == 1)
++    }
++
++    @Test
++    func resync434StopsAfterOneAttempt() async throws {
++        let directory = FileManager.default.temporaryDirectory
++            .appendingPathComponent("MacODATest-\(UUID().uuidString)")
++        defer { try? FileManager.default.removeItem(at: directory) }
++
++        let transport = try FakeTransport()
++        let coreADI = FakeCoreADI()
++        let provider = makeProvider(
++            baseDirectory: directory,
++            transport: transport,
++            coreADI: coreADI
++        )
++        _ = try await provider.fetchAnisetteData()
++
++        transport.setSyncResponse(status: 434, data: Data())
++        do {
++            _ = try await provider.answerResync(
++                simBase64: Data("sim".utf8).base64EncodedString()
++            )
++            Issue.record("Expected 434 to stop")
++        } catch {
++            #expect(error.localizedDescription.contains("after one attempt"))
++        }
++
++        #expect(transport.syncRequestCount == 1)
++        #expect(coreADI.syncCount == 1)
++    }
++
++    @Test
++    func resyncRejectsMissingStatusAndNonZeroStatus() async throws {
++        let directory = FileManager.default.temporaryDirectory
++            .appendingPathComponent("MacODATest-\(UUID().uuidString)")
++        defer { try? FileManager.default.removeItem(at: directory) }
++
++        let transport = try FakeTransport()
++        let coreADI = FakeCoreADI()
++        let provider = makeProvider(
++            baseDirectory: directory,
++            transport: transport,
++            coreADI: coreADI
++        )
++        _ = try await provider.fetchAnisetteData()
++
++        let invalidResponses: [(Data, String)] = [
++            (try plistData(["Response": [:]]), "did not contain Status"),
++            (try plistData(["Response": ["Status": [:]]]), "numeric Status.ec"),
++            (
++                try plistData(["Response": ["Status": ["ec": -1, "em": "bad"]]]),
++                "Apple rejected resync"
++            )
++        ]
++
++        for (data, expected) in invalidResponses {
++            transport.setSyncResponse(status: 200, data: data)
++            do {
++                _ = try await provider.answerResync(
++                    simBase64: Data("sim".utf8).base64EncodedString()
++                )
++                Issue.record("Expected resync rejection: \(expected)")
++            } catch {
++                #expect(error.localizedDescription.contains(expected))
++            }
++        }
++    }
++
++    @Test
++    func provisioningHeadersUseMacOSXAndAkdUserAgent() async throws {
++        let directory = FileManager.default.temporaryDirectory
++            .appendingPathComponent("MacODATest-\(UUID().uuidString)")
++        defer { try? FileManager.default.removeItem(at: directory) }
++
++        let transport = try FakeTransport()
++        let coreADI = FakeCoreADI()
++        let provider = makeProvider(
++            baseDirectory: directory,
++            transport: transport,
++            coreADI: coreADI
++        )
++        _ = try await provider.fetchAnisetteData()
++
++        let requests = transport.requests
++        #expect(!requests.isEmpty)
++        for request in requests {
++            #expect(request.value(forHTTPHeaderField: "User-Agent") == AnisetteConstants.defaultUserAgent)
++            #expect(request.value(forHTTPHeaderField: "X-MMe-Client-Info") == AnisetteConstants.defaultClientInfo)
++            #expect(request.value(forHTTPHeaderField: "X-MMe-Client-Info")?.contains("macOS;") == false)
++        }
++    }
++
++    @Test
++    func resetRemovesIdentityAndStoreButKeepsLibrary() async throws {
++        let directory = FileManager.default.temporaryDirectory
++            .appendingPathComponent("MacODATest-\(UUID().uuidString)")
++        defer { try? FileManager.default.removeItem(at: directory) }
++
++        let transport = try FakeTransport()
++        let coreADI = FakeCoreADI()
++        let provider = makeProvider(
++            baseDirectory: directory,
++            transport: transport,
++            coreADI: coreADI
++        )
++        _ = try await provider.fetchAnisetteData()
++
++        let libraryDirectory = provider.librariesDirectory
++        try FileManager.default.createDirectory(
++            at: libraryDirectory,
++            withIntermediateDirectories: true
++        )
++        let libraryFile = libraryDirectory.appendingPathComponent(
++            MacCoreADIFetcher.libraryFileName
++        )
++        try Data("library".utf8).write(to: libraryFile)
++
++        try await provider.resetProvisioningState()
++
++        #expect(!FileManager.default.fileExists(
++            atPath: directory.appendingPathComponent("macadi/identity.json").path
++        ))
++        #expect(FileManager.default.fileExists(atPath: libraryFile.path))
++    }
++}

@@ -1,0 +1,77 @@
+# SideStore 二合一 On-Device Anisette 修复
+
+本目录保存 iLoader 安装的 `LiveContainer + SideStore nightly` 二合一版本中 On-Device Anisette 登录失败的本地修复。
+
+## 已确认的问题
+
+1. 二合一源码中的 `OnDeviceAnisetteManager` 仍走旧的 `AnisetteDataManager` + 远端 ODA/Android Unicorn 路径，没有使用 macOS CoreADI。
+2. 旧路径在 provisioning 失败后没有可靠清理 pending session，后续会持续返回 `-45063`。
+3. `midFinishProvisioning` 返回 HTTP 401 时没有清理 pending session、丢弃旧 identity 并换新 identity 重试。
+4. `CoreAdi::provisioningFinish` 把 `ProvisioningEnd` 和 `SetIDMSRouting` 绑在一起；routing 失败时调用方会误以为 session 仍未结束，从而对已结束的 session 调用 destroy。
+5. GSA 登录请求仍使用旧的 `GrandSlam.userAgent`，与 provisioning 的 `akd` User-Agent 不一致。
+6. 默认 client info 仍包含 Apple 已拒绝的 `<macOS;...>` 拼写，应使用 `<Mac OS X;...>`。
+7. “Reset adi.pb” 只清 Keychain 中的旧 `adi.pb`，没有清 macOS CoreADI 的 `identity.json` 和 `store/`。
+
+## 修复内容
+
+- `source/AnisetteKit`
+  - 拆分 `provisioningEnd` 与 `updateRouting`，保留旧 `provisioningFinish` 兼容接口。
+  - 新增 `macadi_provisioning_end` C API 和 `MacCoreADI.provisioningEnd`。
+  - 区分 `AlreadyProvisioned` 与普通 CoreADI 错误。
+  - 默认 client info 改为 `<MacBookPro13,2> <Mac OS X;13.1;22C65> <com.apple.AuthKit/1 (com.apple.akd/1.0)>`。
+  - 默认 User-Agent 改为 `akd/1.0 CFNetwork/1404.0.5 Darwin/22.3.0`。
+
+- `source/SideSign`
+  - `MacODAProvider` 在 `ProvisioningEnd` 成功后立即清除 pending session，再单独执行 `SetIDMSRouting`。
+  - HTTP 401 或 native `-45063` 时清理 pending session、丢弃旧 identity/store，换新 identity 最多重试一次。
+  - HTTP 429 立即失败，不重试。
+  - HTTP 434 / `-22421` 的 resync 最多一次，`answerResync` 不会递归重试。
+  - 增加 `resetProvisioningState()`，只清 `identity.json` 和 `store/`，保留已下载的 CoreADI 库。
+  - GSA 登录请求改用 `anisetteData.userAgent`，与 provisioning 保持一致。
+  - 新增 `MacODAProviderTests`，覆盖 401、429、`-45063`、routing 失败、resync、header 一致性和重置。
+
+- `source/SideStore`
+  - `OnDeviceAnisetteManager` 改用 `MacODAProvider`。
+  - `AuthManager.signOut(keepAnisetteData: false)` 会清理 macOS CoreADI identity/store。
+  - 更新 “Reset adi.pb” 提示文案。
+
+- `source/LiveContainer-SideStore`
+  - 已同步上述 SideSign、SideStore 和 AnisetteKit 修复。
+  - `Dependencies/SideSign/Package.swift` 改为本地 `../AnisetteKit`。
+  - 已移除 Xcode workspace `Package.resolved` 中的远端 AnisetteKit pin。
+  - `Dependencies/AnisetteKit` 是 `source/AnisetteKit` 的完整副本，包含 `Vendor/UnicornTCI.xcframework`。
+
+- `source/LiveContainer`
+  - `.github/build_github.sh` 支持通过 `SIDESTORE_IPA=/path/to/SideStore.ipa` 使用本地构建的 SideStore IPA。
+
+## 验证状态
+
+已在 Linux 上完成：
+
+- `AnisetteKit` 完整编译通过。
+- `SideSign` 完整编译通过，14 个测试全部通过。
+- `LiveContainer-SideStore/Dependencies/SideSign` 完整编译通过，14 个测试全部通过。
+- 使用真实 Apple provisioning 流程动态验证了 `ProvisioningEnd` → `SetIDMSRouting` → `headers`，以及 pending session 的 destroy 后重新 begin。
+- 修改过的 SideStore Swift 文件通过 `swiftc -parse`，构建脚本通过 `sh -n`。
+
+尚未在本机完成：
+
+- 完整 iOS App/IPA 构建和真机登录验证。当前主机是 Arch Linux，没有 `xcodebuild`/`xcrun` 和 iOS Swift SDK。
+- 在 macOS/Xcode 上按 [BUILD.md](BUILD.md) 构建后，才能得到可直接安装的修复 IPA。
+
+## 目录
+
+- `source/AnisetteKit`：AnisetteKit 修复源码。
+- `source/SideSign`：SideSign 修复源码和测试。
+- `source/SideStore`：SideStore 修复源码。
+- `source/LiveContainer-SideStore`：二合一实际使用的 SideStore 源码树，已同步修复。
+- `source/LiveContainer`：LiveContainer 源码树和打包脚本。
+- `patches/`：各仓库的 unified diff，便于审查或移植。
+- `scripts/build_macos.sh`：macOS/Xcode 一键构建脚本。
+- `scripts/export_github_repo.sh`：导出不含 `.git`/`.build` 的干净仓库目录，供 GitHub Actions 构建。
+- `.github/workflows/build-oda-fix.yml`：GitHub Actions macOS 构建 workflow。
+
+原始 IPA 保留在 `../iOS开发/`，未修改、未覆盖。
+
+- `LiveContainer+SideStore.ipa` SHA-256：`9cc00834bc7256e8f8c1923dfaf01e8aafa8d8338188378268fd82b07ad90027`
+- `LiveContainer+SideStore-login-fix3.ipa` SHA-256：`1da79b4914706c1e466bb33153b49317ae4c6e3e0a78d8340b06deb490de4e16`

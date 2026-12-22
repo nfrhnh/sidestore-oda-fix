@@ -1,0 +1,2715 @@
+diff --git a/Native/anisette_base.cpp b/Native/anisette_base.cpp
+index edaeeb5..a2e83a8 100644
+--- a/Native/anisette_base.cpp
++++ b/Native/anisette_base.cpp
+@@ -44,6 +44,9 @@ const char* get_anisette_error_description(int32_t code) {
+         case ANISETTE_ERR_SYMBOL_MISSING:          return "Required ADI symbol missing";
+         case ANISETTE_ERR_READ_FILE_FAILED:        return "Failed to read generated file";
+         case ANISETTE_ERR_INVALID_JSON_RESPONSE:   return "Failed to parse response JSON";
++        case ANISETTE_ERR_GUNZIP_FAILED:           return "Failed to decompress gzip data";
++        case ANISETTE_ERR_MACADI_ENGINE_FAILED:    return "macOS CoreADI emulation failed";
++        case ANISETTE_ERR_MACADI_ALREADY_PROVISIONED: return "macOS CoreADI machine is already provisioned";
+         case ADI_ERR_INVALID_PARAMS:               return "Invalid ADI parameters (-45001)";
+         case ADI_ERR_INVALID_PARAMS_DECIPHER:      return "Invalid ADI decipher params (-45002)";
+         case ADI_ERR_INVALID_TRUST_KEY:            return "Invalid ADI trust key (-45003)";
+diff --git a/Native/include/anisette_core.h b/Native/include/anisette_core.h
+index 001071b..7696f2f 100644
+--- a/Native/include/anisette_core.h
++++ b/Native/include/anisette_core.h
+@@ -10,6 +10,7 @@
+ #define ANISETTE_CORE_H
+ 
+ #include <stdint.h>
++#include "macadi_core.h"
+ 
+ #ifdef __cplusplus
+ extern "C" {
+@@ -22,6 +23,9 @@ typedef enum {
+     ANISETTE_ERR_SYMBOL_MISSING            = -3,
+     ANISETTE_ERR_READ_FILE_FAILED          = -4,
+     ANISETTE_ERR_INVALID_JSON_RESPONSE     = -5,
++    ANISETTE_ERR_GUNZIP_FAILED             = -6,
++    ANISETTE_ERR_MACADI_ENGINE_FAILED      = -7,
++    ANISETTE_ERR_MACADI_ALREADY_PROVISIONED = -8,
+ 
+     ADI_ERR_INVALID_PARAMS                 = -45001,
+     ADI_ERR_INVALID_PARAMS_DECIPHER        = -45002,
+diff --git a/Package.swift b/Package.swift
+index a28fba2..2b2cc85 100644
+--- a/Package.swift
++++ b/Package.swift
+@@ -13,19 +13,21 @@ import PackageDescription
+ let unicornBinaryTargets: [Target] = [
+     .binaryTarget(
+         name: "Unicorn",
+-        url: "https://github.com/mahee96/unicorn/releases/download/2.1.4-xcf-a53ddc9/Unicorn.xcframework.zip#AnisetteKit",
+-        checksum: "52e4ac9e2d704c4941adc2c381df8706aabf673dc843611a90b33ad349d562db"
++        path: "Vendor/UnicornTCI.xcframework"
+     )
+ ]
+ let unicornCoreDependencies: [Target.Dependency] = [
+     "Unicorn"
+ ]
+-let unicornLinkerSettings: [LinkerSetting] = []
++let unicornLinkerSettings: [LinkerSetting] = [
++    .linkedLibrary("z")
++]
+ #else
+ let unicornBinaryTargets: [Target] = []
+ let unicornCoreDependencies: [Target.Dependency] = []
+ let unicornLinkerSettings: [LinkerSetting] = [
+-    .linkedLibrary("unicorn")
++    .linkedLibrary("unicorn"),
++    .linkedLibrary("z")
+ ]
+ #endif
+ 
+@@ -50,6 +52,10 @@ let package = Package(
+             cSettings: [
+                 .headerSearchPath(".")
+             ],
++            cxxSettings: [
++                .headerSearchPath("."),
++                .headerSearchPath("../Vendor/UnicornTCI.xcframework/ios-arm64/Headers")
++            ],
+             linkerSettings: unicornLinkerSettings
+         ),
+         .target(
+@@ -62,6 +68,7 @@ let package = Package(
+                 "Package.swift",
+                 "Native", 
+                 "Tests",
++                "Vendor",
+                 "README.md",
+                 "LICENSE"
+             ],
+diff --git a/Sources/AnisetteError.swift b/Sources/AnisetteError.swift
+index a8ad306..3b18dd7 100644
+--- a/Sources/AnisetteError.swift
++++ b/Sources/AnisetteError.swift
+@@ -17,6 +17,10 @@ public enum AnisetteError: LocalizedError, Equatable, Sendable {
+     case adiError(code: Int32, description: String)
+     case librariesNotFound(reason: String)
+     case httpError(statusCode: Int, message: String)
++    case macCoreADINotProvisioned
++    case macCoreADIAlreadyProvisioned
++    case macCoreADIError(reason: String)
++    case gunzipFailed(reason: String)
+ 
+     public var errorDescription: String? {
+         switch self {
+@@ -36,6 +40,14 @@ public enum AnisetteError: LocalizedError, Equatable, Sendable {
+             return "ADI libraries missing: \(reason)"
+         case .httpError(let statusCode, let message):
+             return "HTTP error (\(statusCode)): \(message)"
++        case .macCoreADINotProvisioned:
++            return "The macOS CoreADI machine is not provisioned."
++        case .macCoreADIAlreadyProvisioned:
++            return "The macOS CoreADI machine is already provisioned."
++        case .macCoreADIError(let reason):
++            return "macOS CoreADI error: \(reason)"
++        case .gunzipFailed(let reason):
++            return "Gzip decompression failed: \(reason)"
+         }
+     }
+ }
+diff --git a/Sources/Constants.swift b/Sources/Constants.swift
+index a3acb92..e98dd8b 100644
+--- a/Sources/Constants.swift
++++ b/Sources/Constants.swift
+@@ -9,8 +9,8 @@
+ import Foundation
+ 
+ public enum AnisetteConstants {
+-    public static let defaultClientInfo     = "<MacBookPro18,3> <macOS;26.6;25F84> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
+-    public static let defaultUserAgent      = "AuthKit/1 (Macintosh; OS X 26.6) (com.apple.akd/1.0)"
++    public static let defaultClientInfo     = "<MacBookPro13,2> <Mac OS X;13.1;22C65> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
++    public static let defaultUserAgent      = "akd/1.0 CFNetwork/1404.0.5 Darwin/22.3.0"
+     public static let defaultRoutingInfo    = "17106176"    // 0x01050500 default US routing code 
+     public static let defaultLocalUserID    = "0000000000000000000000000000000000000000000000000000000000000001"
+     public static let defaultSerialNumber   = "0"
+@@ -52,4 +52,4 @@ public enum AnisetteConstants {
+             "libCoreADI.so"
+         ]
+     }
+-}
+\ No newline at end of file
++}
+diff --git a/Native/MacADI/NOTICE.md b/Native/MacADI/NOTICE.md
+new file mode 100644
+index 0000000..161b4d9
+--- /dev/null
++++ b/Native/MacADI/NOTICE.md
+@@ -0,0 +1,56 @@
++# Third-party notices for the emulated Mac
++
++## sacca97/os-findmy-e
++
++`macho.*`, `vm.*` and `core_adi.*` are a C++ port of
++[sacca97/os-findmy-e](https://github.com/sacca97/os-findmy-e) `native/adi-core/src/{macho,vm,adi}.rs`,
++and the provisioning headers in `MacProvisioning.java` and the identity shapes in `MacIdentity.java`
++follow its `tools/machoadi/{gsa,mac_anisette}.py`. Its licence at commit `374d838` (2026-10-19),
++the last before the repository was relicensed GPL-2.0-only in `7896dc3` on 2026-10-27:
++
++```
++MIT License
++
++Copyright (c) 2026 sacca
++
++Permission is hereby granted, free of charge, to any person obtaining a copy
++of this software and associated documentation files (the "Software"), to deal
++in the Software without restriction, including without limitation the rights
++to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++copies of the Software, and to permit persons to whom the Software is
++furnished to do so, subject to the following conditions:
++
++The above copyright notice and this permission notice shall be included in all
++copies or substantial portions of the Software.
++
++THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++SOFTWARE.
++```
++
++## Unicorn
++
++[Unicorn](https://github.com/unicorn-engine/unicorn) 2.1.4 is fetched from source at build time
++(`MacAdi.cmake`, pinned by SHA-256) and linked into `libmacadi.so`. It is licensed under
++**GPL-2.0**, so an APK containing `libmacadi.so` contains GPL-2.0 code.
++
++What that obliges, and where each part is done:
++
++- **The licence and a notice travel with the APK**: `app/src/main/assets/licences/unicorn/` holds
++  Unicorn's own `COPYING` (GPL-2.0), its QEMU licence files, and `NOTICE.txt`, which says where the
++  corresponding source is. `UnicornNoticeTest` fails if the version or hash there stops matching
++  `MacAdi.cmake`.
++- **The corresponding source is offered from the same place as the binary**: `build-release.yml`
++  attaches the exact Unicorn tarball, checked against the pinned hash, to the release.
++- **It is a separate program**: `libmacadi.so` is loaded only in the `:macadi` process, by
++  `MacAdiService`, and the app reaches it over binder (`RemoteMacAdi`). See
++  `docs/emulated-mac-emulator-choice.md`.
++
++## Apple's CoreADI
++
++Not part of this repository or of any build. The app downloads it at runtime from Apple's own
++server - see `MacCoreAdiFetcher.java` and `scripts/locate_mac_coreadi.py`.
+diff --git a/Native/MacADI/core_adi.cpp b/Native/MacADI/core_adi.cpp
+new file mode 100644
+index 0000000..5cc8f97
+--- /dev/null
++++ b/Native/MacADI/core_adi.cpp
+@@ -0,0 +1,251 @@
++#include "core_adi.h"
++
++#include <algorithm>
++
++#include "error.h"
++
++namespace macadi {
++namespace {
++
++constexpr uint32_t INITIALIZE = 0x12DB31C5;
++constexpr uint32_t IS_MACHINE_PROVISIONED = 0xB0EDA7AF;
++constexpr uint32_t PROVISIONING_START = 0x716BD86C;
++constexpr uint32_t PROVISIONING_END = 0x0B2B3196;
++constexpr uint32_t SESSION_DESTROY = 0x55A637C0;
++constexpr uint32_t SET_IDMS_ROUTING = 0x632B8D6E;
++constexpr uint32_t GET_IDMS_ROUTING = 0x85FE63B0;
++constexpr uint32_t SYNCHRONIZE = 0xA54951EC;
++constexpr uint32_t REQUEST_OTP = 0xCFE0B46A;
++constexpr uint32_t STORAGE_DISPOSE = 0x3E58E7F9;
++
++void be32(std::vector<uint8_t> &m, uint32_t v) {
++    for (int s = 24; s >= 0; s -= 8) m.push_back(static_cast<uint8_t>(v >> s));
++}
++
++void be64(std::vector<uint8_t> &m, uint64_t v) {
++    for (int s = 56; s >= 0; s -= 8) m.push_back(static_cast<uint8_t>(v >> s));
++}
++
++std::vector<uint8_t> dsIdMessage(int64_t dsId) {
++    std::vector<uint8_t> m;
++    be64(m, static_cast<uint64_t>(dsId));
++    return m;
++}
++
++const std::string LEGACY_STORE = "adi.pb";
++
++}  // namespace
++
++CoreAdi::CoreAdi(const std::vector<uint8_t> &image, uint64_t dispatch)
++    : vm_(image), dispatch_(dispatch) {}
++
++void CoreAdi::check(const char *op, Reply r) {
++    if (r.rc < 0 || r.ret < 0) {
++        const int32_t code = r.ret < 0 ? r.ret : r.rc;
++        throw AdiError(std::string("adi: ") + op + " failed: " + std::to_string(code),
++                       code);
++    }
++}
++
++CoreAdi::Reply CoreAdi::call(uint32_t code, const std::vector<uint8_t> &message) {
++    std::vector<uint8_t> buf(std::max<size_t>(0x800, 8 + message.size()), 0);
++    buf[3] = 1;  // encryption type: clear
++    buf[7] = 1;
++    std::copy(message.begin(), message.end(), buf.begin() + 8);
++    const uint64_t bufAddr = vm_.scratch(buf.size());
++    vm_.write(bufAddr, buf);
++
++    const uint64_t params = vm_.scratch(0x20);
++    vm_.write(params, std::vector<uint8_t>(0x20, 0));
++    vm_.writeU64(params, bufAddr);
++    vm_.writeU32(params + 0x08, static_cast<uint32_t>(8 + message.size()));
++    vm_.writeU32(params + 0x0C, 4);
++    vm_.writeU32(params + 0x10, 0);
++
++    const int32_t rc = static_cast<int32_t>(static_cast<uint32_t>(vm_.invoke(dispatch_, {code, params})));
++    const std::vector<uint8_t> head = vm_.read(bufAddr, 4);
++    const int32_t ret = static_cast<int32_t>((static_cast<uint32_t>(head[0]) << 24) |
++                                             (static_cast<uint32_t>(head[1]) << 16) |
++                                             (static_cast<uint32_t>(head[2]) << 8) |
++                                             static_cast<uint32_t>(head[3]));
++    vm_.write(bufAddr + 4, std::vector<uint8_t>(4, 0));
++    return Reply{rc, ret};
++}
++
++uint64_t CoreAdi::cell(uint64_t v) {
++    const uint64_t a = vm_.scratch(8);
++    vm_.writeU64(a, v);
++    return a;
++}
++
++uint64_t CoreAdi::input(const std::vector<uint8_t> &data) {
++    const uint64_t a = vm_.scratch(std::max<size_t>(data.size(), 16));
++    vm_.write(a, data);
++    return a;
++}
++
++std::vector<uint8_t> CoreAdi::slice(uint64_t ptr, uint64_t len) {
++    const uint64_t p = vm_.readU64(ptr);
++    const uint32_t n = vm_.readU32(len);
++    if (p == 0 || n == 0) return {};
++    return vm_.read(p, n);
++}
++
++void CoreAdi::beginSession() {
++    // Provisioning writes the legacy whole-machine blob as well as the per-user one, and while it
++    // is present the library reports the machine unprovisioned (see storePut). A process that
++    // restarts never sees it, because storePut refuses it; one that provisions and then asks for
++    // headers in the same process would, and sent Apple an empty machine id (ec -80009). So it
++    // goes before every session, not only on load.
++    vm_.files().erase(std::string(STORE_DIR) + "/" + LEGACY_STORE);
++    rawBeginSession();
++}
++
++CoreAdi::Reply CoreAdi::rawBeginSession() {
++    vm_.resetSession();
++    return initialize();
++}
++
++CoreAdi::Reply CoreAdi::initialize() {
++    vm_.scratchReset();
++    return call(INITIALIZE, {});
++}
++
++CoreAdi::Reply CoreAdi::isMachineProvisioned(int64_t dsId) {
++    vm_.scratchReset();
++    return call(IS_MACHINE_PROVISIONED, dsIdMessage(dsId));
++}
++
++CoreAdi::Otp CoreAdi::requestOtp(int64_t dsId) {
++    vm_.scratchReset();
++    const uint64_t midP = cell(0), midL = cell(0), otpP = cell(0), otpL = cell(0);
++    std::vector<uint8_t> m = dsIdMessage(dsId);
++    for (const uint64_t v : {midP, midL, otpP, otpL}) be64(m, v);
++    const Reply reply = call(REQUEST_OTP, m);
++    Otp out{reply, slice(midP, midL), slice(otpP, otpL)};
++    // The library hands back pointers into its own storage; release them.
++    if (!out.mid.empty() && !out.otp.empty()) storageDispose(vm_.readU64(midP));
++    return out;
++}
++
++std::pair<CoreAdi::Reply, uint64_t> CoreAdi::getRouting(int64_t dsId) {
++    vm_.scratchReset();
++    const uint64_t routingCell = cell(0);
++    std::vector<uint8_t> r = dsIdMessage(dsId);
++    be64(r, routingCell);
++    const Reply reply = call(GET_IDMS_ROUTING, r);
++    return {reply, vm_.readU64(routingCell)};
++}
++
++CoreAdi::ProvisioningStart CoreAdi::provisioningStart(int64_t dsId,
++                                                      const std::vector<uint8_t> &spim) {
++    vm_.scratchReset();
++    const uint64_t spimBuf = input(spim);
++    const uint64_t cpimP = cell(0), cpimL = cell(0), session = cell(0);
++    std::vector<uint8_t> m = dsIdMessage(dsId);
++    be64(m, spimBuf);
++    be32(m, static_cast<uint32_t>(spim.size()));
++    for (const uint64_t v : {cpimP, cpimL, session}) be64(m, v);
++    const Reply reply = call(PROVISIONING_START, m);
++    return {reply, slice(cpimP, cpimL), vm_.readU32(session)};
++}
++
++CoreAdi::Reply CoreAdi::storageDispose(uint64_t ptr) {
++    std::vector<uint8_t> m;
++    be64(m, ptr);
++    return call(STORAGE_DISPOSE, m);
++}
++
++CoreAdi::Reply CoreAdi::setRouting(int64_t dsId, uint64_t routing) {
++    vm_.scratchReset();
++    std::vector<uint8_t> m = dsIdMessage(dsId);
++    be64(m, routing);
++    return call(SET_IDMS_ROUTING, m);
++}
++
++void CoreAdi::storePut(const std::string &name, const std::vector<uint8_t> &data) {
++    // The legacy whole-machine blob is never restored: whenever it is present, the library
++    // reports the machine unprovisioned without reading the per-user one (os-findmy-e,
++    // mac_anisette.py). Restoring it would make every later session look unprovisioned.
++    if (name == LEGACY_STORE) return;
++    vm_.files()[std::string(STORE_DIR) + "/" + name] = data;
++}
++
++std::vector<std::pair<std::string, std::vector<uint8_t>>> CoreAdi::storeFiles() {
++    const std::string prefix = std::string(STORE_DIR) + "/";
++    std::vector<std::pair<std::string, std::vector<uint8_t>>> out;
++    for (const auto &f : vm_.files()) {
++        if (f.first.rfind(prefix, 0) == 0) out.emplace_back(f.first.substr(prefix.size()), f.second);
++    }
++    return out;
++}
++
++Headers CoreAdi::headers(int64_t dsId) {
++    beginSession();
++    if (isMachineProvisioned(dsId).ret != 0) throw NotProvisioned();
++
++    const Otp otp = requestOtp(dsId);
++    check("RequestOTP", otp.reply);
++
++    const std::pair<Reply, uint64_t> routing = getRouting(dsId);
++    check("GetIDMSRouting", routing.first);
++    return Headers{otp.mid, otp.otp, routing.second};
++}
++
++std::pair<std::vector<uint8_t>, uint32_t> CoreAdi::provisioningBegin(
++        int64_t dsId, const std::vector<uint8_t> &spim) {
++    beginSession();
++    if (isMachineProvisioned(dsId).ret == 0) throw AlreadyProvisioned();
++
++    const ProvisioningStart started = provisioningStart(dsId, spim);
++    check("ProvisioningStart", started.reply);
++    return {started.cpim, started.session};
++}
++
++void CoreAdi::provisioningEnd(int64_t dsId, uint32_t session, const std::vector<uint8_t> &ptm,
++                              const std::vector<uint8_t> &tk) {
++    (void)dsId;
++    vm_.scratchReset();
++    const uint64_t ptmBuf = input(ptm), tkBuf = input(tk);
++    std::vector<uint8_t> m;
++    be32(m, session);
++    be64(m, ptmBuf);
++    be32(m, static_cast<uint32_t>(ptm.size()));
++    be64(m, tkBuf);
++    be32(m, static_cast<uint32_t>(tk.size()));
++    check("ProvisioningEnd", call(PROVISIONING_END, m));
++}
++
++void CoreAdi::provisioningFinish(int64_t dsId, uint32_t session, const std::vector<uint8_t> &ptm,
++                                 const std::vector<uint8_t> &tk, uint64_t routing) {
++    provisioningEnd(dsId, session, ptm, tk);
++    check("SetIDMSRouting", setRouting(dsId, routing));
++}
++
++void CoreAdi::provisioningDestroy(uint32_t session) {
++    vm_.scratchReset();
++    std::vector<uint8_t> m;
++    be32(m, session);
++    check("SessionDestroy", call(SESSION_DESTROY, m));
++}
++
++std::pair<std::vector<uint8_t>, std::vector<uint8_t>> CoreAdi::sync(
++        int64_t dsId, const std::vector<uint8_t> &sim) {
++    beginSession();
++    vm_.scratchReset();
++    const uint64_t simBuf = input(sim);
++    const uint64_t midP = cell(0), midL = cell(0), srmP = cell(0), srmL = cell(0);
++    std::vector<uint8_t> m = dsIdMessage(dsId);
++    be64(m, simBuf);
++    be32(m, static_cast<uint32_t>(sim.size()));
++    for (const uint64_t v : {midP, midL, srmP, srmL}) be64(m, v);
++    check("Synchronize", call(SYNCHRONIZE, m));
++    return {slice(midP, midL), slice(srmP, srmL)};
++}
++
++void CoreAdi::updateRouting(int64_t dsId, uint64_t routing) {
++    beginSession();
++    check("SetIDMSRouting", setRouting(dsId, routing));
++}
++
++}  // namespace macadi
+diff --git a/Native/MacADI/core_adi.h b/Native/MacADI/core_adi.h
+new file mode 100644
+index 0000000..99facd1
+--- /dev/null
++++ b/Native/MacADI/core_adi.h
+@@ -0,0 +1,124 @@
++// The CoreADI dispatcher, `_vdfut768ig(function_code, CoreADIParameters *)`, and the handful of
++// operations Anisette needs from it.
++//
++// Requests are big-endian; pointers inside a message are 8-byte big-endian addresses *inside the
++// emulated process*. After Dadoum/apple-crates adi/src/{core_adi,calls}.rs, by way of
++// sacca97/os-findmy-e native/adi-core/src/adi.rs (MIT), which this ports.
++//
++// **One high-level call is one session.** Each starts by putting the VM back to its post-load
++// state and calling Initialize, the way a fresh process would. Nothing accumulates between calls,
++// which is what lets a bump allocator stand in for malloc. The one exception is provisioning:
++// provisioningBegin and provisioningFinish must share a session, with nothing in between.
++
++#pragma once
++
++#include <cstdint>
++#include <map>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "vm.h"
++
++namespace macadi {
++
++struct Headers {
++    std::vector<uint8_t> mid;  // X-Apple-I-MD-M, raw
++    std::vector<uint8_t> otp;  // X-Apple-I-MD, raw
++    uint64_t routing;          // X-Apple-I-MD-RINFO
++};
++
++class CoreAdi {
++public:
++    // `dispatch` is the offset of _vdfut768ig in this build. Java knows it, by the build's sha256,
++    // and refuses any file it does not recognise before this is ever called.
++    CoreAdi(const std::vector<uint8_t> &image, uint64_t dispatch);
++
++    void setHostUuid(const uint8_t uuid[16]) { vm_.setHostUuid(uuid); }
++    void setFrozenTime(int64_t secs) { vm_.setFrozenTime(secs); }
++    void setCallTimeout(uint64_t micros) { vm_.setCallTimeout(micros); }
++    Vm &vm() { return vm_; }
++
++    // The store, as (file name, bytes). Persist it after every call that can change it - which is
++    // every call, since RequestOTP rewrites it.
++    void storePut(const std::string &name, const std::vector<uint8_t> &data);
++    std::vector<std::pair<std::string, std::vector<uint8_t>>> storeFiles();
++
++    // One session: what a machine puts on one request.
++    Headers headers(int64_t dsId);
++
++    // Start provisioning with Apple's spim; returns (cpim, session).
++    std::pair<std::vector<uint8_t>, uint32_t> provisioningBegin(int64_t dsId,
++                                                                const std::vector<uint8_t> &spim);
++    // Finish with what Apple returned for the cpim. Same session as provisioningBegin.
++    // This only ends the provisioning session; routing is updated separately so a routing
++    // failure cannot make the caller destroy a session that has already ended.
++    void provisioningEnd(int64_t dsId, uint32_t session, const std::vector<uint8_t> &ptm,
++                         const std::vector<uint8_t> &tk);
++
++    // Compatibility helper for older callers: ends the session and then sets routing in the
++    // same session. New code should call provisioningEnd and updateRouting separately.
++    void provisioningFinish(int64_t dsId, uint32_t session, const std::vector<uint8_t> &ptm,
++                            const std::vector<uint8_t> &tk, uint64_t routing);
++
++    // Discard a pending provisioning session. Call this whenever a session started by
++    // provisioningBegin cannot be completed; otherwise later attempts fail with -45063.
++    void provisioningDestroy(uint32_t session);
++
++    // Answer Apple's resync request (a 434 carrying X-Apple-I-MD-DATA): returns (mid, srm).
++    std::pair<std::vector<uint8_t>, std::vector<uint8_t>> sync(int64_t dsId,
++                                                               const std::vector<uint8_t> &sim);
++
++    // Persist the routing value Apple returns after a resync.
++    void updateRouting(int64_t dsId, uint64_t routing);
++
++    // ---- The raw calls, one dispatcher call each, for scripts/adi-emulator-diff/ ----------------
++    //
++    // These are the operations os-findmy-e's adi-core exposes, with the same inputs and the same
++    // outputs, so its offline driver can be replayed here call for call and the two printed side by
++    // side (app/src/test/macadi-host/macadi_diff.cpp). The high-level calls above are built from
++    // them, so the comparison covers the code the app runs.
++    struct Reply {
++        int32_t rc;   // the dispatcher's status
++        int32_t ret;  // the operation's own, negative on failure
++    };
++    struct Otp {
++        Reply reply;
++        std::vector<uint8_t> mid;
++        std::vector<uint8_t> otp;
++    };
++    struct ProvisioningStart {
++        Reply reply;
++        std::vector<uint8_t> cpim;
++        uint32_t session;
++    };
++
++    // adi-core's begin_session: back to the post-load state, then Initialize. Unlike the app's
++    // beginSession it leaves adi.pb in place, as adi-core does - see beginSession for why the app
++    // removes it.
++    Reply rawBeginSession();
++    Reply isMachineProvisioned(int64_t dsId);
++    Otp requestOtp(int64_t dsId);
++    std::pair<Reply, uint64_t> getRouting(int64_t dsId);
++    ProvisioningStart provisioningStart(int64_t dsId, const std::vector<uint8_t> &spim);
++
++    // Every file in the virtual filesystem, by full path, as adi-core's Vm::files().
++    const std::map<std::string, std::vector<uint8_t>> &vmFiles() { return vm_.files(); }
++
++private:
++    void beginSession();
++    Reply call(uint32_t code, const std::vector<uint8_t> &message);
++    uint64_t cell(uint64_t v);
++    uint64_t input(const std::vector<uint8_t> &data);
++    std::vector<uint8_t> slice(uint64_t ptr, uint64_t len);
++    static void check(const char *op, Reply r);
++
++    Reply initialize();
++    Reply storageDispose(uint64_t ptr);
++    Reply setRouting(int64_t dsId, uint64_t routing);
++
++    Vm vm_;
++    uint64_t dispatch_;
++};
++
++}  // namespace macadi
+diff --git a/Native/MacADI/error.h b/Native/MacADI/error.h
+new file mode 100644
+index 0000000..ba4ac8a
+--- /dev/null
++++ b/Native/MacADI/error.h
+@@ -0,0 +1,42 @@
++#pragma once
++
++#include <cstdint>
++#include <stdexcept>
++#include <string>
++
++namespace macadi {
++
++// Everything this library can fail with. The message is what reaches Java, and through it the
++// log the user is asked to attach, so it says which layer failed: the Mach-O, the emulation, or
++// Apple's library answering with an error of its own.
++class Error : public std::runtime_error {
++public:
++    explicit Error(const std::string &message) : std::runtime_error(message) {}
++};
++
++// The library is not provisioned yet. Distinct because it is the one failure that has a remedy:
++// provisioning.
++class NotProvisioned : public Error {
++public:
++    NotProvisioned() : Error("the machine is not provisioned") {}
++};
++
++class AlreadyProvisioned : public Error {
++public:
++    AlreadyProvisioned() : Error("the machine is already provisioned") {}
++};
++
++// A negative result returned by CoreADI itself. Kept separate from harness failures so callers
++// can distinguish "not provisioned" from "the library rejected the request".
++class AdiError : public Error {
++public:
++    AdiError(const std::string &message, int32_t code)
++        : Error(message), code_(code) {}
++
++    int32_t code() const { return code_; }
++
++private:
++    int32_t code_;
++};
++
++}  // namespace macadi
+diff --git a/Native/MacADI/macho.cpp b/Native/MacADI/macho.cpp
+new file mode 100644
+index 0000000..cd40177
+--- /dev/null
++++ b/Native/MacADI/macho.cpp
+@@ -0,0 +1,178 @@
++#include "macho.h"
++
++#include <cstring>
++#include <unordered_set>
++
++#include "error.h"
++
++namespace macadi {
++namespace {
++
++constexpr uint32_t MH_MAGIC_64 = 0xFEEDFACF;
++constexpr uint32_t LC_SEGMENT_64 = 0x19;
++constexpr uint32_t LC_DYLD_INFO = 0x22;
++constexpr uint32_t LC_DYLD_INFO_ONLY = 0x80000022;
++
++uint32_t u32At(const std::vector<uint8_t> &d, size_t o) {
++    if (o + 4 > d.size()) throw Error("mach-o: truncated");
++    uint32_t v;
++    std::memcpy(&v, d.data() + o, 4);
++    return v;  // little-endian host on every ABI this is built for
++}
++
++uint64_t u64At(const std::vector<uint8_t> &d, size_t o) {
++    if (o + 8 > d.size()) throw Error("mach-o: truncated");
++    uint64_t v;
++    std::memcpy(&v, d.data() + o, 8);
++    return v;
++}
++
++uint64_t uleb(const std::vector<uint8_t> &d, size_t &o) {
++    uint64_t v = 0;
++    unsigned shift = 0;
++    for (;;) {
++        if (o >= d.size()) throw Error("mach-o: truncated leb");
++        const uint8_t b = d[o++];
++        if (shift < 64) v |= static_cast<uint64_t>(b & 0x7F) << shift;
++        shift += 7;
++        if ((b & 0x80) == 0) return v;
++    }
++}
++
++int64_t sleb(const std::vector<uint8_t> &d, size_t &o) {
++    int64_t v = 0;
++    unsigned shift = 0;
++    for (;;) {
++        if (o >= d.size()) throw Error("mach-o: truncated leb");
++        const uint8_t b = d[o++];
++        if (shift < 64) v |= static_cast<int64_t>(b & 0x7F) << shift;
++        shift += 7;
++        if ((b & 0x80) == 0) {
++            if (shift < 64 && (b & 0x40) != 0) v |= -(static_cast<int64_t>(1) << shift);
++            return v;
++        }
++    }
++}
++
++}  // namespace
++
++MachO MachO::parse(const std::vector<uint8_t> &d) {
++    if (u32At(d, 0) != MH_MAGIC_64) throw Error("mach-o: not a thin 64-bit Mach-O");
++    const uint32_t ncmds = u32At(d, 16);
++
++    MachO m;
++    size_t bindOff = 0, bindLen = 0, lazyOff = 0, lazyLen = 0;
++    size_t off = 32;
++    for (uint32_t i = 0; i < ncmds; i++) {
++        const uint32_t cmd = u32At(d, off);
++        const uint32_t size = u32At(d, off + 4);
++        if (cmd == LC_SEGMENT_64) {
++            m.segments_.push_back(Segment{
++                    u64At(d, off + 24), u64At(d, off + 32), u64At(d, off + 40),
++                    u64At(d, off + 48), (u32At(d, off + 60) & 2) != 0});
++        } else if (cmd == LC_DYLD_INFO || cmd == LC_DYLD_INFO_ONLY) {
++            bindOff = u32At(d, off + 16);
++            bindLen = u32At(d, off + 20);
++            lazyOff = u32At(d, off + 32);
++            lazyLen = u32At(d, off + 36);
++        }
++        if (size == 0) throw Error("mach-o: zero-sized load command");
++        off += size;
++    }
++
++    std::vector<Bind> binds = m.readBinds(d, bindOff, bindLen, false);
++    std::vector<Bind> lazy = m.readBinds(d, lazyOff, lazyLen, true);
++    binds.insert(binds.end(), lazy.begin(), lazy.end());
++    m.binds_ = std::move(binds);
++    return m;
++}
++
++std::vector<Bind> MachO::readBinds(const std::vector<uint8_t> &d, size_t start, size_t len,
++                                   bool lazy) const {
++    std::vector<Bind> out;
++    if (len == 0) return out;
++    if (start + len > d.size()) throw Error("mach-o: bind stream outside the file");
++
++    const size_t end = start + len;
++    size_t o = start;
++    std::string symbol;
++    int64_t addend = 0;
++    size_t seg = 0;
++    uint64_t segOff = 0;
++
++    auto push = [&]() {
++        if (seg >= segments_.size()) throw Error("mach-o: bad bind segment");
++        out.push_back(Bind{segments_[seg].vmaddr + segOff, symbol, addend});
++    };
++
++    while (o < end) {
++        const uint8_t byte = d[o++];
++        const uint8_t op = byte & 0xF0;
++        const uint64_t imm = byte & 0x0F;
++        switch (op) {
++            case 0x00:  // DONE - but lazy streams carry one per entry, so keep going there
++                if (!lazy) return out;
++                break;
++            case 0x10:  // SET_DYLIB_ORDINAL_IMM
++            case 0x30:  // SET_DYLIB_SPECIAL_IMM
++            case 0x50:  // SET_TYPE_IMM
++                break;
++            case 0x20:  // SET_DYLIB_ORDINAL_ULEB
++                uleb(d, o);
++                break;
++            case 0x40: {  // SET_SYMBOL_TRAILING_FLAGS_IMM
++                const void *nul = std::memchr(d.data() + o, 0, end - o);
++                if (nul == nullptr) throw Error("mach-o: bad symbol");
++                const size_t z = static_cast<const uint8_t *>(nul) - (d.data() + o);
++                symbol.assign(reinterpret_cast<const char *>(d.data() + o), z);
++                o += z + 1;
++                break;
++            }
++            case 0x60:  // SET_ADDEND_SLEB
++                addend = sleb(d, o);
++                break;
++            case 0x70:  // SET_SEGMENT_AND_OFFSET_ULEB
++                seg = static_cast<size_t>(imm);
++                segOff = uleb(d, o);
++                break;
++            case 0x80:  // ADD_ADDR_ULEB
++                segOff += uleb(d, o);
++                break;
++            case 0x90:  // DO_BIND
++                push();
++                segOff += 8;
++                break;
++            case 0xA0:  // DO_BIND_ADD_ADDR_ULEB
++                push();
++                segOff += uleb(d, o) + 8;
++                break;
++            case 0xB0:  // DO_BIND_ADD_ADDR_IMM_SCALED
++                push();
++                segOff += imm * 8 + 8;
++                break;
++            case 0xC0: {  // DO_BIND_ULEB_TIMES_SKIPPING_ULEB
++                const uint64_t count = uleb(d, o);
++                const uint64_t skip = uleb(d, o);
++                for (uint64_t i = 0; i < count; i++) {
++                    push();
++                    segOff += skip + 8;
++                }
++                break;
++            }
++            default:
++                throw Error("mach-o: unsupported bind opcode " + std::to_string(op));
++        }
++    }
++    return out;
++}
++
++std::vector<std::string> MachO::bindSymbols() const {
++    std::vector<std::string> out;
++    std::unordered_set<std::string> seen;
++    for (const Bind &b : binds_) {
++        if (seen.insert(b.symbol).second) out.push_back(b.symbol);
++    }
++    return out;
++}
++
++}  // namespace macadi
+diff --git a/Native/MacADI/macho.h b/Native/MacADI/macho.h
+new file mode 100644
+index 0000000..818bcf7
+--- /dev/null
++++ b/Native/MacADI/macho.h
+@@ -0,0 +1,50 @@
++// A minimal reader for the one Mach-O this library loads: Apple's CoreADI, x86_64 slice, as it
++// ships in iTunes 12.8.3 for Mac. Segments to map and the dyld bind stream to stub - nothing else.
++//
++// Classic LC_DYLD_INFO only. The builds this is for predate chained fixups, and a build that used
++// them would be refused by the sha256 check in Java long before it got here.
++
++#pragma once
++
++#include <cstdint>
++#include <string>
++#include <vector>
++
++namespace macadi {
++
++struct Segment {
++    uint64_t vmaddr;
++    uint64_t vmsize;
++    uint64_t fileoff;
++    uint64_t filesize;
++    bool writable;
++};
++
++struct Bind {
++    uint64_t address;
++    std::string symbol;
++    int64_t addend;
++};
++
++class MachO {
++public:
++    // Throws macadi::Error on anything that is not a thin little-endian 64-bit Mach-O with a
++    // bind stream this reader understands.
++    static MachO parse(const std::vector<uint8_t> &image);
++
++    const std::vector<Segment> &segments() const { return segments_; }
++    const std::vector<Bind> &binds() const { return binds_; }
++
++    // Distinct imported symbols, in first-seen order: binds, then lazy binds. The index of a symbol
++    // in this list is what places its stub, so the order is part of the memory layout.
++    std::vector<std::string> bindSymbols() const;
++
++private:
++    std::vector<Bind> readBinds(const std::vector<uint8_t> &d, size_t start, size_t len,
++                                bool lazy) const;
++
++    std::vector<Segment> segments_;
++    std::vector<Bind> binds_;
++};
++
++}  // namespace macadi
+diff --git a/Native/MacADI/vm.cpp b/Native/MacADI/vm.cpp
+new file mode 100644
+index 0000000..16d852c
+--- /dev/null
++++ b/Native/MacADI/vm.cpp
+@@ -0,0 +1,678 @@
++#include "vm.h"
++
++#include <algorithm>
++#include <cstring>
++#include <ctime>
++
++#include "error.h"
++#include "macho.h"
++
++namespace macadi {
++
++const char *const STORE_DIR = "/Users/Shared/adi";
++
++namespace {
++
++constexpr uint64_t PAGE = 0x1000;
++constexpr uint64_t RETURN_ADDRESS = 0x40000000;
++constexpr uint64_t HEAP_ADDRESS = 0x40010000;
++constexpr uint64_t HEAP_SIZE = 0x01000000;
++constexpr uint64_t STACK_ADDRESS = 0x50000000;
++constexpr uint64_t STACK_SIZE = 0x00200000;
++constexpr uint64_t STUB_ADDRESS = 0x60000000;
++constexpr uint64_t STUB_SIZE = 0x20000;
++constexpr uint64_t DATA_ADDRESS = 0x60020000;
++constexpr uint64_t DATA_SIZE = 0x20000;
++constexpr uint64_t SCRATCH_ADDRESS = 0x60040000;
++constexpr uint64_t SCRATCH_SIZE = 0x40000;
++constexpr uint64_t OBJECT_ADDRESS = 0x60080000;
++constexpr uint64_t OBJECT_SIZE = 0x40000;
++constexpr uint64_t SLOT = 0x10;
++constexpr uint32_t TCG_BUFFER_SIZE = 8u * 1024 * 1024;
++
++constexpr size_t STAT_SIZE = 144;
++constexpr size_t STATFS_SIZE = 2168;
++constexpr uint16_t S_IFDIR_ = 0040000;
++constexpr uint16_t S_IFREG_ = 0100000;
++constexpr uint64_t O_CREAT_ = 0x0200;  // Darwin's values, not Linux's
++constexpr uint64_t O_TRUNC_ = 0x0400;
++constexpr uint64_t ENOENT_ = 2;
++constexpr uint64_t EBADF_ = 9;
++constexpr uint64_t EEXIST_ = 17;
++constexpr uint64_t EISDIR_ = 21;
++constexpr uint64_t FAILED = ~static_cast<uint64_t>(0);
++
++const char *const DATA_SYMBOLS[] = {
++        "stack_chk_guard",       "kCFAllocatorDefault",    "kCFBooleanFalse",
++        "kCFBooleanTrue",        "kCFErrorDomainOSStatus", "kCFURLFileSecurityKey",
++        "kCFURLIsDirectoryKey",  "kCFURLIsHiddenKey",      "kCFURLTypeIdentifierKey",
++        "kUTTypePlainText",
++};
++
++const int ARG_REGS[] = {UC_X86_REG_RDI, UC_X86_REG_RSI, UC_X86_REG_RDX,
++                        UC_X86_REG_RCX, UC_X86_REG_R8,  UC_X86_REG_R9};
++
++std::string norm(const std::string &s) {
++    const size_t i = s.find_first_not_of('_');
++    return i == std::string::npos ? std::string() : s.substr(i);
++}
++
++bool isDataSymbol(const std::string &normalised) {
++    for (const char *d : DATA_SYMBOLS) {
++        if (normalised == d) return true;
++    }
++    return false;
++}
++
++// CRC-32, as the Python harness does (zlib.crc32), so inodes are stable per path.
++uint64_t inode(const std::string &path) {
++    uint32_t crc = ~0u;
++    for (const unsigned char b : path) {
++        crc ^= b;
++        for (int i = 0; i < 8; i++) crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
++    }
++    return 0x10000 + ((~crc) & 0xFFFFF);
++}
++
++void put16(uint8_t *b, uint16_t v) { std::memcpy(b, &v, 2); }
++void put32(uint8_t *b, uint32_t v) { std::memcpy(b, &v, 4); }
++void put64(uint8_t *b, uint64_t v) { std::memcpy(b, &v, 8); }
++
++}  // namespace
++
++bool Vm::handlerFor(const std::string &n, Handler &out) {
++    auto set = [&](Kind k, uint64_t v = 0) {
++        out = Handler{k, v};
++        return true;
++    };
++    if (n == "stack_chk_fail") return set(Kind::Abort);
++    if (n == "pthread_rwlock_init" || n == "pthread_rwlock_rdlock" ||
++        n == "pthread_rwlock_wrlock" || n == "pthread_rwlock_unlock" ||
++        n == "pthread_rwlock_destroy")
++        return set(Kind::Ret, 0);
++    if (n == "getuid") return set(Kind::Ret, 501);
++    if (n == "umask") return set(Kind::Ret, 0022);
++    if (n == "arc4random") return set(Kind::Ret, 0x12345678);
++    if (n == "arc4random_buf") return set(Kind::Arc4Buf);
++    if (n == "gethostuuid") return set(Kind::HostUuid);
++    if (n == "gettimeofday") return set(Kind::TimeOfDay);
++    if (n == "error") return set(Kind::Errno);  // ___error, i.e. errno's address
++    if (n == "objc_msgSend") return set(Kind::ObjcMsgSend);
++    if (n == "NSVersionOfRunTimeLibrary") return set(Kind::Ret, 0x100000000ull);
++    if (n == "CFErrorGetCode" || n == "CFErrorGetDomain" || n == "CFRelease" ||
++        n == "CSBackupIsItemExcluded" || n == "notify_post")
++        return set(Kind::Ret, 0);
++    if (n == "CSBackupSetItemExcluded" || n == "CFFileSecuritySetMode" ||
++        n == "CFURLSetResourcePropertyForKey")
++        return set(Kind::Ret, 1);
++    if (n == "malloc") return set(Kind::Malloc);
++    if (n == "free" || n == "fchmod" || n == "fcntl" || n == "lockf") return set(Kind::Ret, 0);
++    if (n == "open") return set(Kind::Open);
++    if (n == "close") return set(Kind::Close);
++    if (n == "read") return set(Kind::Read);
++    if (n == "write") return set(Kind::Write);
++    if (n == "lstat$INODE64" || n == "stat$INODE64") return set(Kind::Lstat);
++    if (n == "fstat$INODE64") return set(Kind::Fstat);
++    if (n == "statfs$INODE64") return set(Kind::Statfs);
++    if (n == "mkdir") return set(Kind::Mkdir);
++    if (n == "unlink") return set(Kind::Unlink);
++    if (n == "chmod") return set(Kind::Chmod);
++    if (n == "ftruncate") return set(Kind::Ftruncate);
++    if (n == "getenv") return set(Kind::Getenv);
++    if (n == "CFURLCreateFromFileSystemRepresentation") return set(Kind::CfurlCreate);
++    if (n == "CFURLCopyResourcePropertyForKey") return set(Kind::CfurlCopyProp);
++    return false;
++}
++
++void Vm::check(uc_err err, const char *what) const {
++    if (err != UC_ERR_OK) {
++        throw Error(std::string("unicorn: ") + what + ": " + uc_strerror(err));
++    }
++}
++
++Vm::Vm(const std::vector<uint8_t> &image) {
++    const MachO macho = MachO::parse(image);
++    check(uc_open(UC_ARCH_X86, UC_MODE_64, &uc_), "open");
++    // Unicorn reserves a 1 GiB translation cache by default and flushes it only when full, so one
++    // engine serving header sets for the life of :macadi grew by ~20 KB a call on its way there
++    // (150 MB resident after 3000 calls; macadi_selftest). With 8 MiB it levels off and a call
++    // takes no longer: what CoreADI runs translates into less than that.
++    check(uc_ctl_set_tcg_buffer_size(uc_, TCG_BUFFER_SIZE), "set translation cache size");
++
++    try {
++        const std::pair<uint64_t, uint64_t> regions[] = {
++                {RETURN_ADDRESS, PAGE},       {HEAP_ADDRESS, HEAP_SIZE},
++                {STACK_ADDRESS, STACK_SIZE},  {STUB_ADDRESS, STUB_SIZE},
++                {DATA_ADDRESS, DATA_SIZE},    {SCRATCH_ADDRESS, SCRATCH_SIZE},
++                {OBJECT_ADDRESS, OBJECT_SIZE},
++        };
++        for (const auto &r : regions) check(uc_mem_map(uc_, r.first, r.second, UC_PROT_ALL), "map");
++
++        for (const Segment &seg : macho.segments()) {
++            const uint64_t size = (seg.vmsize + PAGE - 1) / PAGE * PAGE;
++            if (size == 0) continue;
++            check(uc_mem_map(uc_, seg.vmaddr, size, UC_PROT_ALL), "map segment");
++            if (seg.filesize != 0) {
++                if (seg.fileoff + seg.filesize > image.size()) {
++                    throw Error("mach-o: segment outside the file");
++                }
++                check(uc_mem_write(uc_, seg.vmaddr, image.data() + seg.fileoff, seg.filesize),
++                      "load segment");
++            }
++        }
++        const std::vector<uint8_t> rets(STUB_SIZE, 0xC3);
++        check(uc_mem_write(uc_, STUB_ADDRESS, rets.data(), rets.size()), "write stubs");
++
++        std::unordered_map<std::string, uint64_t> stubAddr;
++        std::unordered_map<std::string, uint64_t> dataCell;
++        const std::vector<std::string> symbols = macho.bindSymbols();
++        for (size_t i = 0; i < symbols.size(); i++) {
++            const std::string &sym = symbols[i];
++            const std::string n = norm(sym);
++            if (isDataSymbol(n)) {
++                const uint64_t cell = DATA_ADDRESS + i * SLOT;
++                const uint64_t obj = OBJECT_ADDRESS + i * SLOT;
++                writeU64(cell, obj);
++                dataCell[sym] = cell;
++                objectOf_[n] = obj;
++                keyByObject_[obj] = sym;
++            } else {
++                const uint64_t addr = STUB_ADDRESS + i * SLOT;
++                stubAddr[sym] = addr;
++                Handler h{};
++                if (handlerFor(n, h)) handlers_[addr] = h;
++            }
++        }
++        for (const Bind &b : macho.binds()) {
++            uint64_t target;
++            if (auto it = dataCell.find(b.symbol); it != dataCell.end()) {
++                target = it->second;
++            } else if (auto st = stubAddr.find(b.symbol); st != stubAddr.end()) {
++                target = st->second;
++            } else {
++                throw Error("mach-o: unbound symbol " + b.symbol);
++            }
++            writeU64(b.address, target + static_cast<uint64_t>(b.addend));
++        }
++
++        heapCur_ = HEAP_ADDRESS;
++        scratchCur_ = SCRATCH_ADDRESS;
++        objCur_ = OBJECT_ADDRESS;
++        nextUrl_ = OBJECT_ADDRESS;
++        nextFd_ = 3;
++        const uint8_t defaultUuid[16] = {0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
++                                         0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF};
++        std::memcpy(hostUuid_, defaultUuid, 16);
++        dirs_ = {"/", "/Users", "/Users/Shared", STORE_DIR};
++
++        // Long-lived cells (errno, getenv strings) live below the per-call scratch base.
++        errnoAddr_ = bumpScratch(8);
++        const std::pair<const char *, const char *> env[] = {
++                {"HOME", "/Users/aditest"}, {"USER", "aditest"}, {"TMPDIR", "/tmp/"}};
++        std::vector<std::pair<uint64_t, std::string>> cells;
++        for (const auto &kv : env) {
++            const std::string v = kv.second;
++            const uint64_t a = bumpScratch(v.size() + 1);
++            getenvAddr_[kv.first] = a;
++            cells.emplace_back(a, v);
++        }
++        scratchBase_ = scratchCur_;
++        for (const auto &c : cells) {
++            std::vector<uint8_t> bytes(c.second.begin(), c.second.end());
++            bytes.push_back(0);
++            write(c.first, bytes);
++        }
++
++        check(uc_hook_add(uc_, &stubHook_, UC_HOOK_CODE, reinterpret_cast<void *>(&Vm::onStub),
++                          this, STUB_ADDRESS, STUB_ADDRESS + STUB_SIZE - 1),
++              "hook stubs");
++        check(uc_hook_add(uc_, &unmappedHook_, UC_HOOK_MEM_UNMAPPED,
++                          reinterpret_cast<void *>(&Vm::onUnmapped), this, 1, 0),
++              "hook unmapped");
++
++        for (const Segment &seg : macho.segments()) {
++            if (seg.writable && seg.vmsize != 0) {
++                snapshot_.segments.emplace_back(seg.vmaddr, read(seg.vmaddr, seg.vmsize));
++            }
++        }
++        snapshot_.cells = read(DATA_ADDRESS, PAGE);
++        snapshot_.heapCur = heapCur_;
++        snapshot_.objCur = objCur_;
++        snapshot_.nextUrl = nextUrl_;
++        snapshot_.nextFd = nextFd_;
++        zeros_.assign(STACK_SIZE, 0);
++    } catch (...) {
++        uc_close(uc_);
++        uc_ = nullptr;
++        throw;
++    }
++}
++
++Vm::~Vm() {
++    if (uc_ != nullptr) uc_close(uc_);
++}
++
++void Vm::onStub(uc_engine *uc, uint64_t address, uint32_t, void *self) {
++    Vm *vm = static_cast<Vm *>(self);
++    const auto it = vm->handlers_.find(address);
++    if (it == vm->handlers_.end()) return;  // an import nothing needed answering: just `ret`
++    // Nothing may throw past this frame: it is called from inside Unicorn's C code.
++    try {
++        uint64_t result = 0;
++        if (vm->call(it->second, result)) {
++            uc_reg_write(uc, UC_X86_REG_RAX, &result);
++        }
++    } catch (...) {
++        vm->fault_ = "a stand-in for an imported function failed";
++        uc_emu_stop(uc);
++    }
++}
++
++bool Vm::onUnmapped(uc_engine *uc, uc_mem_type type, uint64_t address, int size, int64_t,
++                    void *self) {
++    Vm *vm = static_cast<Vm *>(self);
++    uint64_t rip = 0;
++    uc_reg_read(uc, UC_X86_REG_RIP, &rip);
++    const char *kind = type == UC_MEM_READ_UNMAPPED    ? "read"
++                       : type == UC_MEM_WRITE_UNMAPPED ? "write"
++                                                       : "fetch";
++    char message[160];
++    std::snprintf(message, sizeof message, "%s-unmapped at %#llx (size %d) rip=%#llx", kind,
++                  static_cast<unsigned long long>(address), size,
++                  static_cast<unsigned long long>(rip));
++    vm->fault_ = message;
++    return false;
++}
++
++uint64_t Vm::arg(int i) const {
++    uint64_t v = 0;
++    uc_reg_read(uc_, ARG_REGS[i], &v);
++    return v;
++}
++
++std::string Vm::cstr(uint64_t addr) const {
++    std::string out;
++    while (out.size() < 4096) {
++        uint8_t b = 0;
++        if (uc_mem_read(uc_, addr + out.size(), &b, 1) != UC_ERR_OK || b == 0) break;
++        out.push_back(static_cast<char>(b));
++    }
++    return out;
++}
++
++uint64_t Vm::fail(uint64_t err) {
++    poke32(errnoAddr_, static_cast<uint32_t>(err));
++    return FAILED;
++}
++
++// Writes made on the library's behalf from inside a hook. Failure is ignored, as in the reference:
++// the library supplied the address, and an unmapped one faults on its own at the next access.
++void Vm::poke32(uint64_t addr, uint32_t v) { uc_mem_write(uc_, addr, &v, 4); }
++
++void Vm::poke64(uint64_t addr, uint64_t v) { uc_mem_write(uc_, addr, &v, 8); }
++
++void Vm::fillStat(uint64_t addr, const std::string &path, bool isDir, int64_t size) {
++    uint8_t b[STAT_SIZE] = {};
++    put32(b + 0, 0x1000003);
++    put16(b + 4, static_cast<uint16_t>((isDir ? S_IFDIR_ : S_IFREG_) | 0755));
++    put16(b + 6, isDir ? 2 : 1);
++    put64(b + 8, inode(path));
++    put32(b + 16, 501);
++    put32(b + 20, 20);
++    put64(b + 96, static_cast<uint64_t>(size));
++    put64(b + 104, static_cast<uint64_t>((size + 511) / 512));
++    put32(b + 112, 4096);
++    uc_mem_write(uc_, addr, b, sizeof b);
++}
++
++uint64_t Vm::bumpScratch(uint64_t size) {
++    const uint64_t addr = scratchCur_;
++    scratchCur_ += (size + 0xF) & ~static_cast<uint64_t>(0xF);
++    if (scratchCur_ > SCRATCH_ADDRESS + SCRATCH_SIZE) throw Error("emulation: scratch exhausted");
++    return addr;
++}
++
++bool Vm::call(const Handler &h, uint64_t &r) {
++    switch (h.kind) {
++        case Kind::Abort:
++            fault_ = "stack check failed";
++            uc_emu_stop(uc_);
++            return false;
++        case Kind::Ret:
++            r = h.value;
++            return true;
++        case Kind::Arc4Buf: {
++            const uint64_t buf = arg(0);
++            const size_t n = static_cast<size_t>(arg(1));
++            std::vector<uint8_t> bytes(n);
++            for (size_t i = 0; i < n; i++) bytes[i] = static_cast<uint8_t>(i * 7 + 3);
++            uc_mem_write(uc_, buf, bytes.data(), bytes.size());
++            r = 0;
++            return true;
++        }
++        case Kind::HostUuid:
++            uc_mem_write(uc_, arg(0), hostUuid_, 16);
++            r = 0;
++            return true;
++        case Kind::TimeOfDay: {
++            const uint64_t tv = arg(0);
++            if (tv != 0) {
++                uint64_t s, us;
++                if (frozenTime_ >= 0) {
++                    s = static_cast<uint64_t>(frozenTime_);
++                    us = 0;
++                } else {
++                    timespec now{};
++                    clock_gettime(CLOCK_REALTIME, &now);
++                    s = static_cast<uint64_t>(now.tv_sec);
++                    us = static_cast<uint64_t>(now.tv_nsec / 1000);
++                }
++                poke64(tv, s);
++                poke64(tv + 8, us);
++            }
++            r = 0;
++            return true;
++        }
++        case Kind::Errno:
++            r = errnoAddr_;
++            return true;
++        case Kind::ObjcMsgSend: {
++            const std::string sel = cstr(arg(1));
++            if (sel == "processInfo") {
++                r = objCur_;
++                objCur_ += 0x100;
++            } else if (sel == "operatingSystem") {
++                r = 0x0D;
++            } else if (sel == "isOperatingSystemAtLeastVersion:") {
++                r = 1;
++            } else {
++                r = 0;
++            }
++            return true;
++        }
++        case Kind::Malloc: {
++            // A bump allocator, like the harness Apple has accepted. Nothing is freed: the VM is
++            // put back to its post-load snapshot between sessions instead.
++            const uint64_t size = (std::max<uint64_t>(arg(0), 0x20) + 0xF) & ~static_cast<uint64_t>(0xF);
++            const uint64_t addr = heapCur_;
++            if (addr + size > HEAP_ADDRESS + HEAP_SIZE) {
++                fault_ = "emulated heap exhausted";
++                uc_emu_stop(uc_);
++                return false;
++            }
++            heapCur_ = addr + size;
++            r = addr;
++            return true;
++        }
++        case Kind::Open: {
++            std::string path = cstr(arg(0));
++            const uint64_t flags = arg(1);
++            if (auto it = files_.find(path); it != files_.end()) {
++                if (flags & O_TRUNC_) it->second.clear();
++            } else if (flags & O_CREAT_) {
++                files_[path] = {};
++            } else if (dirs_.count(path) != 0) {
++                r = fail(EISDIR_);
++                return true;
++            } else {
++                r = fail(ENOENT_);
++                return true;
++            }
++            const uint64_t fd = nextFd_++;
++            fds_[fd] = Fd{std::move(path), 0};
++            r = fd;
++            return true;
++        }
++        case Kind::Close:
++            fds_.erase(arg(0));
++            r = 0;
++            return true;
++        case Kind::Read: {
++            const uint64_t fd = arg(0), buf = arg(1);
++            const size_t n = static_cast<size_t>(arg(2));
++            auto it = fds_.find(fd);
++            if (it == fds_.end()) {
++                r = fail(EBADF_);
++                return true;
++            }
++            const auto f = files_.find(it->second.path);
++            static const std::vector<uint8_t> empty;
++            const std::vector<uint8_t> &data = f == files_.end() ? empty : f->second;
++            const size_t start = std::min(it->second.off, data.size());
++            const size_t len = std::min(n, data.size() - start);
++            if (len != 0) uc_mem_write(uc_, buf, data.data() + start, len);
++            it->second.off += len;
++            r = len;
++            return true;
++        }
++        case Kind::Write: {
++            const uint64_t fd = arg(0), buf = arg(1);
++            const size_t n = static_cast<size_t>(arg(2));
++            auto it = fds_.find(fd);
++            if (it == fds_.end()) {
++                r = fail(EBADF_);
++                return true;
++            }
++            std::vector<uint8_t> payload(n);
++            if (n != 0 && uc_mem_read(uc_, buf, payload.data(), n) != UC_ERR_OK) payload.clear();
++            std::vector<uint8_t> &data = files_[it->second.path];
++            const size_t off = it->second.off;
++            if (off > data.size()) data.resize(off, 0);
++            const size_t end = off + payload.size();
++            if (end > data.size()) data.resize(end, 0);
++            std::copy(payload.begin(), payload.end(), data.begin() + static_cast<long>(off));
++            it->second.off = end;
++            r = n;
++            return true;
++        }
++        case Kind::Lstat: {
++            const std::string path = cstr(arg(0));
++            const uint64_t buf = arg(1);
++            if (auto f = files_.find(path); f != files_.end()) {
++                fillStat(buf, path, false, static_cast<int64_t>(f->second.size()));
++                r = 0;
++            } else if (dirs_.count(path) != 0) {
++                fillStat(buf, path, true, 0);
++                r = 0;
++            } else {
++                r = fail(ENOENT_);
++            }
++            return true;
++        }
++        case Kind::Fstat: {
++            const uint64_t fd = arg(0), buf = arg(1);
++            auto it = fds_.find(fd);
++            if (it == fds_.end()) {
++                r = fail(EBADF_);
++                return true;
++            }
++            const auto f = files_.find(it->second.path);
++            const int64_t size = f == files_.end() ? 0 : static_cast<int64_t>(f->second.size());
++            const std::string path = it->second.path;
++            fillStat(buf, path, false, size);
++            r = 0;
++            return true;
++        }
++        case Kind::Statfs: {
++            std::vector<uint8_t> raw(STATFS_SIZE, 0);
++            put32(raw.data(), 0x1000003);
++            uc_mem_write(uc_, arg(1), raw.data(), raw.size());
++            r = 0;
++            return true;
++        }
++        case Kind::Mkdir: {
++            std::string path = cstr(arg(0));
++            if (files_.count(path) != 0 || dirs_.count(path) != 0) {
++                r = fail(EEXIST_);
++                return true;
++            }
++            dirs_.insert(std::move(path));
++            r = 0;
++            return true;
++        }
++        case Kind::Unlink: {
++            const std::string path = cstr(arg(0));
++            r = files_.erase(path) != 0 ? 0 : fail(ENOENT_);
++            return true;
++        }
++        case Kind::Chmod: {
++            const std::string path = cstr(arg(0));
++            r = (files_.count(path) != 0 || dirs_.count(path) != 0) ? 0 : fail(ENOENT_);
++            return true;
++        }
++        case Kind::Ftruncate: {
++            const uint64_t fd = arg(0);
++            const size_t len = static_cast<size_t>(arg(1));
++            auto it = fds_.find(fd);
++            if (it == fds_.end()) {
++                r = fail(EBADF_);
++                return true;
++            }
++            files_[it->second.path].resize(len, 0);
++            r = 0;
++            return true;
++        }
++        case Kind::Getenv: {
++            const auto it = getenvAddr_.find(cstr(arg(0)));
++            r = it == getenvAddr_.end() ? 0 : it->second;
++            return true;
++        }
++        case Kind::CfurlCreate: {
++            const uint64_t buf = arg(1);
++            const size_t len = static_cast<size_t>(arg(2));
++            std::string path(len, '\0');
++            if (len != 0 && uc_mem_read(uc_, buf, path.data(), len) != UC_ERR_OK) path.clear();
++            nextUrl_ += 0x10;
++            urls_[nextUrl_] = path;
++            r = nextUrl_;
++            return true;
++        }
++        case Kind::CfurlCopyProp: {
++            const uint64_t url = arg(0), key = arg(1), out = arg(2);
++            const auto u = urls_.find(url);
++            const std::string path = u == urls_.end() ? std::string() : u->second;
++            const auto k = keyByObject_.find(key);
++            const std::string name = k == keyByObject_.end() ? std::string() : norm(k->second);
++            auto obj = [&](const char *n) {
++                const auto it = objectOf_.find(n);
++                return it == objectOf_.end() ? 0 : it->second;
++            };
++            if (name == "kCFURLIsDirectoryKey") {
++                poke64(out, dirs_.count(path) != 0 ? obj("kCFBooleanTrue") : obj("kCFBooleanFalse"));
++                r = 1;
++            } else if (name == "kCFURLIsHiddenKey") {
++                poke64(out, obj("kCFBooleanFalse"));
++                r = 1;
++            } else if (name == "kCFURLFileSecurityKey" || name == "kCFURLTypeIdentifierKey") {
++                poke64(out, OBJECT_ADDRESS);
++                r = 1;
++            } else {
++                r = 0;
++            }
++            return true;
++        }
++    }
++    r = 0;
++    return true;
++}
++
++uint64_t Vm::invoke(uint64_t address, const std::vector<uint64_t> &args) {
++    for (size_t i = 0; i < args.size() && i < 6; i++) {
++        check(uc_reg_write(uc_, ARG_REGS[i], &args[i]), "set argument");
++    }
++    uint64_t rsp = STACK_ADDRESS + STACK_SIZE - 0x1000;
++    writeU64(rsp, RETURN_ADDRESS);
++    check(uc_reg_write(uc_, UC_X86_REG_RSP, &rsp), "set rsp");
++    uint64_t zero = 0;
++    check(uc_reg_write(uc_, UC_X86_REG_RBP, &zero), "set rbp");
++    fault_.clear();
++
++    const uc_err err = uc_emu_start(uc_, address, RETURN_ADDRESS, callTimeoutUs_, 0);
++    if (!fault_.empty()) {
++        const std::string message = fault_;
++        fault_.clear();
++        throw Error("emulation: " + message);
++    }
++    uint64_t rip = 0;
++    uc_reg_read(uc_, UC_X86_REG_RIP, &rip);
++    // Unicorn reports a timeout as success, with the guest stopped wherever it was.
++    if (err == UC_ERR_OK && rip != RETURN_ADDRESS) {
++        char message[160];
++        std::snprintf(message, sizeof message,
++                      "emulation: no return within %llu ms, stopped at rip=%#llx",
++                      static_cast<unsigned long long>(callTimeoutUs_ / 1000),
++                      static_cast<unsigned long long>(rip));
++        throw Error(message);
++    }
++    if (err != UC_ERR_OK) {
++        char message[160];
++        std::snprintf(message, sizeof message, "emulation failed at rip=%#llx: %s",
++                      static_cast<unsigned long long>(rip), uc_strerror(err));
++        throw Error(message);
++    }
++    uint64_t rax = 0;
++    check(uc_reg_read(uc_, UC_X86_REG_RAX, &rax), "read rax");
++    return rax;
++}
++
++void Vm::resetSession() {
++    for (const auto &seg : snapshot_.segments) write(seg.first, seg.second);
++    write(DATA_ADDRESS, snapshot_.cells);
++    check(uc_mem_unmap(uc_, HEAP_ADDRESS, HEAP_SIZE), "unmap heap");
++    check(uc_mem_map(uc_, HEAP_ADDRESS, HEAP_SIZE, UC_PROT_ALL), "map heap");
++    check(uc_mem_write(uc_, STACK_ADDRESS, zeros_.data(), zeros_.size()), "clear stack");
++    const uint64_t base = scratchBase_;
++    const size_t dirty = static_cast<size_t>(scratchCur_ - scratchBase_);
++    heapCur_ = snapshot_.heapCur;
++    objCur_ = snapshot_.objCur;
++    nextUrl_ = snapshot_.nextUrl;
++    nextFd_ = snapshot_.nextFd;
++    scratchCur_ = scratchBase_;
++    fds_.clear();
++    urls_.clear();
++    fault_.clear();
++    writeU64(errnoAddr_, 0);
++    if (dirty != 0) {
++        check(uc_mem_write(uc_, base, zeros_.data(), std::min(dirty, zeros_.size())),
++              "clear scratch");
++    }
++}
++
++uint64_t Vm::scratch(size_t size) { return bumpScratch(size); }
++
++void Vm::scratchReset() { scratchCur_ = scratchBase_; }
++
++void Vm::write(uint64_t addr, const std::vector<uint8_t> &data) {
++    if (data.empty()) return;
++    check(uc_mem_write(uc_, addr, data.data(), data.size()), "write");
++}
++
++void Vm::writeU32(uint64_t addr, uint32_t v) {
++    check(uc_mem_write(uc_, addr, &v, 4), "write");
++}
++
++void Vm::writeU64(uint64_t addr, uint64_t v) {
++    check(uc_mem_write(uc_, addr, &v, 8), "write");
++}
++
++std::vector<uint8_t> Vm::read(uint64_t addr, size_t len) const {
++    std::vector<uint8_t> out(len);
++    if (len != 0) check(uc_mem_read(uc_, addr, out.data(), len), "read");
++    return out;
++}
++
++uint32_t Vm::readU32(uint64_t addr) const {
++    uint32_t v = 0;
++    check(uc_mem_read(uc_, addr, &v, 4), "read");
++    return v;
++}
++
++uint64_t Vm::readU64(uint64_t addr) const {
++    uint64_t v = 0;
++    check(uc_mem_read(uc_, addr, &v, 8), "read");
++    return v;
++}
++
++void Vm::setHostUuid(const uint8_t uuid[16]) { std::memcpy(hostUuid_, uuid, 16); }
++
++}  // namespace macadi
+diff --git a/Native/MacADI/vm.h b/Native/MacADI/vm.h
+new file mode 100644
+index 0000000..ff3c363
+--- /dev/null
++++ b/Native/MacADI/vm.h
+@@ -0,0 +1,142 @@
++// Apple's macOS CoreADI, x86_64, run under Unicorn - plus the few pieces of macOS userland it
++// asks for.
++//
++// The dylib's preferred base is 0, so every segment is mapped at its literal vmaddr and nothing
++// is rebased. Each imported function gets a stub address holding a single `ret`; a code hook on
++// the stub page runs the handler in C++, sets rax, and the `ret` returns to the caller. Imported
++// data symbols point at per-symbol cells.
++//
++// Ported from sacca97/os-findmy-e (MIT), native/adi-core/src/vm.rs, which in turn mirrors the
++// Python harness its results were measured with. Behaviour is kept identical on purpose, down to
++// the deterministic arc4random: that harness is what Apple has been seen to accept, and a
++// "tidier" stand-in is an untested one.
++
++#pragma once
++
++#include <cstdint>
++#include <map>
++#include <set>
++#include <string>
++#include <unordered_map>
++#include <vector>
++
++#include <unicorn/unicorn.h>
++
++namespace macadi {
++
++// Where the library keeps its provisioning state. A virtual directory: the files live in memory
++// here, and Java persists them between sessions.
++extern const char *const STORE_DIR;
++
++class Vm {
++public:
++    explicit Vm(const std::vector<uint8_t> &image);
++    ~Vm();
++    Vm(const Vm &) = delete;
++    Vm &operator=(const Vm &) = delete;
++
++    // Run address(args...) until it returns to our sentinel; the result is rax.
++    uint64_t invoke(uint64_t address, const std::vector<uint64_t> &args);
++
++    // Back to the state right after loading, as if a fresh process had started. The store, the
++    // host UUID and the clock are kept; library memory, descriptors and allocator counters are
++    // not. Translated code stays cached, which is what makes this cheap. Between sessions only -
++    // a provisioning session id lives in library memory.
++    void resetSession();
++
++    // Per-call scratch for request buffers and out-cells, reset between top-level calls.
++    uint64_t scratch(size_t size);
++    void scratchReset();
++
++    void write(uint64_t addr, const std::vector<uint8_t> &data);
++    void writeU32(uint64_t addr, uint32_t v);
++    void writeU64(uint64_t addr, uint64_t v);
++    std::vector<uint8_t> read(uint64_t addr, size_t len) const;
++    uint32_t readU32(uint64_t addr) const;
++    uint64_t readU64(uint64_t addr) const;
++
++    std::map<std::string, std::vector<uint8_t>> &files() { return files_; }
++
++    void setHostUuid(const uint8_t uuid[16]);
++
++    // Pin gettimeofday to `secs` for tests; negative is the real clock.
++    //
++    // Never in the app. A frozen clock makes the OTP a constant, and Apple then accepts the
++    // machine for about a minute and refuses it after (os-findmy-e EVIDENCE.md sections 8-9).
++    void setFrozenTime(int64_t secs) { frozenTime_ = secs; }
++
++    // A ceiling on one invoke(), in microseconds. Real calls finish in well under a second; this
++    // is so a call that loops under emulation stops, rather than holding a core until Android
++    // kills the process while the app's binder call waits on it.
++    void setCallTimeout(uint64_t micros) { callTimeoutUs_ = micros; }
++
++private:
++    enum class Kind {
++        Abort, Ret, Arc4Buf, HostUuid, TimeOfDay, Errno, ObjcMsgSend, Malloc, Open, Close, Read,
++        Write, Lstat, Fstat, Statfs, Mkdir, Unlink, Chmod, Ftruncate, Getenv, CfurlCreate,
++        CfurlCopyProp,
++    };
++    struct Handler {
++        Kind kind;
++        uint64_t value;
++    };
++    struct Fd {
++        std::string path;
++        size_t off;
++    };
++    struct Snapshot {
++        std::vector<std::pair<uint64_t, std::vector<uint8_t>>> segments;
++        std::vector<uint8_t> cells;
++        uint64_t heapCur;
++        uint64_t objCur;
++        uint64_t nextUrl;
++        uint64_t nextFd;
++    };
++
++    static bool handlerFor(const std::string &name, Handler &out);
++    static void onStub(uc_engine *uc, uint64_t address, uint32_t size, void *self);
++    static bool onUnmapped(uc_engine *uc, uc_mem_type type, uint64_t address, int size,
++                           int64_t value, void *self);
++
++    // Runs the stand-in for one imported function. Returns false when it stopped the emulation
++    // instead of returning a value.
++    bool call(const Handler &h, uint64_t &result);
++
++    uint64_t arg(int i) const;
++    std::string cstr(uint64_t addr) const;
++    uint64_t fail(uint64_t err);
++    void poke32(uint64_t addr, uint32_t v);
++    void poke64(uint64_t addr, uint64_t v);
++    void fillStat(uint64_t addr, const std::string &path, bool isDir, int64_t size);
++    uint64_t bumpScratch(uint64_t size);
++    void check(uc_err err, const char *what) const;
++
++    uc_engine *uc_ = nullptr;
++    uc_hook stubHook_ = 0;
++    uc_hook unmappedHook_ = 0;
++
++    std::unordered_map<uint64_t, Handler> handlers_;
++    std::unordered_map<std::string, uint64_t> objectOf_;
++    std::unordered_map<uint64_t, std::string> keyByObject_;
++    uint64_t heapCur_ = 0;
++    uint64_t scratchCur_ = 0;
++    uint64_t scratchBase_ = 0;
++    uint64_t objCur_ = 0;
++    uint64_t nextUrl_ = 0;
++    uint64_t errnoAddr_ = 0;
++    std::map<std::string, uint64_t> getenvAddr_;
++    std::map<std::string, std::vector<uint8_t>> files_;
++    std::set<std::string> dirs_;
++    std::map<uint64_t, Fd> fds_;
++    uint64_t nextFd_ = 3;
++    std::map<uint64_t, std::string> urls_;
++    uint8_t hostUuid_[16];
++    int64_t frozenTime_ = -1;
++    uint64_t callTimeoutUs_ = 30ULL * 1000 * 1000;
++    std::string fault_;
++
++    Snapshot snapshot_;
++    std::vector<uint8_t> zeros_;
++};
++
++}  // namespace macadi
+diff --git a/Native/include/macadi_core.h b/Native/include/macadi_core.h
+new file mode 100644
+index 0000000..8e7a6b6
+--- /dev/null
++++ b/Native/include/macadi_core.h
+@@ -0,0 +1,135 @@
++//
++//  macadi_core.h
++//  AnisetteKit
++//
++//  C bridge for Apple's macOS x86_64 CoreADI running under Unicorn.
++//
++
++#ifndef MACADI_CORE_H
++#define MACADI_CORE_H
++
++#include <stddef.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++typedef struct macadi_handle macadi_handle;
++
++void macadi_free(void *ptr);
++
++// Opens an in-memory CoreADI image. `dispatch_offset` is the file offset of _vdfut768ig in the
++// exact build identified by the caller. On failure, *out_handle is NULL and *out_error (when
++// non-NULL) receives an allocated UTF-8 message that must be released with macadi_free().
++int32_t macadi_open(
++    const uint8_t *image,
++    size_t image_len,
++    uint64_t dispatch_offset,
++    macadi_handle **out_handle,
++    char **out_error
++);
++
++void macadi_close(macadi_handle *handle);
++
++int32_t macadi_set_host_uuid(
++    macadi_handle *handle,
++    const uint8_t uuid[16],
++    char **out_error
++);
++
++int32_t macadi_store_put(
++    macadi_handle *handle,
++    const char *name,
++    const uint8_t *data,
++    size_t data_len,
++    char **out_error
++);
++
++// Returns {"files":[{"name":"...","data":"<base64>"},...]}.
++int32_t macadi_store_files_json(
++    macadi_handle *handle,
++    char **out_json,
++    char **out_error
++);
++
++// Returns {"mid":"<base64>","otp":"<base64>","routing":"<decimal>"}.
++int32_t macadi_headers_json(
++    macadi_handle *handle,
++    int64_t ds_id,
++    char **out_json,
++    char **out_error
++);
++
++// Returns {"cpim":"<base64>","session":<uint32>}.
++int32_t macadi_provisioning_begin_json(
++    macadi_handle *handle,
++    int64_t ds_id,
++    const uint8_t *spim,
++    size_t spim_len,
++    char **out_json,
++    char **out_error
++);
++
++int32_t macadi_provisioning_finish(
++    macadi_handle *handle,
++    int64_t ds_id,
++    uint32_t session,
++    const uint8_t *ptm,
++    size_t ptm_len,
++    const uint8_t *tk,
++    size_t tk_len,
++    uint64_t routing,
++    char **out_error
++);
++
++int32_t macadi_provisioning_end(
++    macadi_handle *handle,
++    int64_t ds_id,
++    uint32_t session,
++    const uint8_t *ptm,
++    size_t ptm_len,
++    const uint8_t *tk,
++    size_t tk_len,
++    char **out_error
++);
++
++int32_t macadi_session_destroy(
++    macadi_handle *handle,
++    uint32_t session,
++    char **out_error
++);
++
++// Returns {"mid":"<base64>","srm":"<base64>"}.
++int32_t macadi_sync_json(
++    macadi_handle *handle,
++    int64_t ds_id,
++    const uint8_t *sim,
++    size_t sim_len,
++    char **out_json,
++    char **out_error
++);
++
++int32_t macadi_update_routing(
++    macadi_handle *handle,
++    int64_t ds_id,
++    uint64_t routing,
++    char **out_error
++);
++
++// Decompresses one gzip member. `max_output` bounds resident memory. On success, *out_data is
++// allocated with malloc() and must be released with macadi_free().
++int32_t macadi_gunzip(
++    const uint8_t *source,
++    size_t source_len,
++    size_t max_output,
++    uint8_t **out_data,
++    size_t *out_len,
++    char **out_error
++);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* MACADI_CORE_H */
+diff --git a/Native/macadi_bridge.cpp b/Native/macadi_bridge.cpp
+new file mode 100644
+index 0000000..933e2a4
+--- /dev/null
++++ b/Native/macadi_bridge.cpp
+@@ -0,0 +1,406 @@
++//
++//  macadi_bridge.cpp
++//  AnisetteKit
++//
++//  C bridge around the macOS CoreADI emulator and gzip helper used by the ODA downloader.
++//
++
++#include "include/macadi_core.h"
++
++#include <zlib.h>
++
++#include <algorithm>
++#include <climits>
++#include <cstdlib>
++#include <cstring>
++#include <exception>
++#include <memory>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "MacADI/core_adi.h"
++#include "MacADI/error.h"
++#include "anisette_base.h"
++
++struct macadi_handle {
++    std::unique_ptr<macadi::CoreAdi> engine;
++};
++
++namespace {
++
++void setError(char **out_error, const std::string &message) {
++    if (!out_error) return;
++    *out_error = static_cast<char *>(std::malloc(message.size() + 1));
++    if (!*out_error) return;
++    std::memcpy(*out_error, message.c_str(), message.size() + 1);
++}
++
++void clearOutput(char **out) {
++    if (out) *out = nullptr;
++}
++
++template <typename Body>
++int32_t runGuarded(char **out_error, Body body) {
++    clearOutput(out_error);
++    try {
++        body();
++        return 0;
++    } catch (const macadi::AdiError &e) {
++        setError(out_error, e.what());
++        return e.code();
++    } catch (const macadi::NotProvisioned &e) {
++        setError(out_error, e.what());
++        return ADI_ERR_NOT_PROVISIONED;
++    } catch (const macadi::AlreadyProvisioned &e) {
++        setError(out_error, e.what());
++        return ANISETTE_ERR_MACADI_ALREADY_PROVISIONED;
++    } catch (const std::exception &e) {
++        setError(out_error, e.what());
++        return ANISETTE_ERR_MACADI_ENGINE_FAILED;
++    } catch (...) {
++        setError(out_error, "unknown macOS CoreADI failure");
++        return ANISETTE_ERR_MACADI_ENGINE_FAILED;
++    }
++}
++
++macadi::CoreAdi *engineFor(macadi_handle *handle) {
++    if (!handle || !handle->engine) {
++        throw macadi::Error("macOS CoreADI handle is null");
++    }
++    return handle->engine.get();
++}
++
++std::string jsonEscape(const std::string &value) {
++    static const char hex[] = "0123456789abcdef";
++    std::string out;
++    out.reserve(value.size() + 8);
++    for (const unsigned char c : value) {
++        switch (c) {
++            case '"':  out += "\\\""; break;
++            case '\\': out += "\\\\"; break;
++            case '\b': out += "\\b"; break;
++            case '\f': out += "\\f"; break;
++            case '\n': out += "\\n"; break;
++            case '\r': out += "\\r"; break;
++            case '\t': out += "\\t"; break;
++            default:
++                if (c < 0x20) {
++                    out += "\\u00";
++                    out += hex[(c >> 4) & 0xF];
++                    out += hex[c & 0xF];
++                } else {
++                    out += static_cast<char>(c);
++                }
++        }
++    }
++    return out;
++}
++
++void writeAllocatedString(char **out_json, const std::string &json) {
++    if (!out_json) return;
++    *out_json = static_cast<char *>(std::malloc(json.size() + 1));
++    if (!*out_json) throw macadi::Error("out of memory while building response");
++    std::memcpy(*out_json, json.c_str(), json.size() + 1);
++}
++
++std::vector<uint8_t> copyVector(const uint8_t *data, size_t len) {
++    if (len == 0) return {};
++    if (len != 0 && !data) throw macadi::Error("input buffer is null");
++    return std::vector<uint8_t>(data, data + len);
++}
++
++}  // namespace
++
++extern "C" {
++
++void macadi_free(void *ptr) {
++    std::free(ptr);
++}
++
++int32_t macadi_open(
++    const uint8_t *image,
++    size_t image_len,
++    uint64_t dispatch_offset,
++    macadi_handle **out_handle,
++    char **out_error
++) {
++    if (out_handle) *out_handle = nullptr;
++    if (!out_handle || !image || image_len == 0 || dispatch_offset == 0) {
++        setError(out_error, "invalid macOS CoreADI open arguments");
++        return ANISETTE_ERR_INVALID_ARGUMENT;
++    }
++    return runGuarded(out_error, [&]() {
++        auto opened = std::make_unique<macadi_handle>();
++        opened->engine = std::make_unique<macadi::CoreAdi>(
++            copyVector(image, image_len), dispatch_offset);
++        *out_handle = opened.release();
++    });
++}
++
++void macadi_close(macadi_handle *handle) {
++    delete handle;
++}
++
++int32_t macadi_set_host_uuid(
++    macadi_handle *handle,
++    const uint8_t uuid[16],
++    char **out_error
++) {
++    if (!uuid) {
++        setError(out_error, "host UUID buffer is null");
++        return ANISETTE_ERR_INVALID_ARGUMENT;
++    }
++    return runGuarded(out_error, [&]() {
++        engineFor(handle)->setHostUuid(uuid);
++    });
++}
++
++int32_t macadi_store_put(
++    macadi_handle *handle,
++    const char *name,
++    const uint8_t *data,
++    size_t data_len,
++    char **out_error
++) {
++    if (!name) {
++        setError(out_error, "store file name is null");
++        return ANISETTE_ERR_INVALID_ARGUMENT;
++    }
++    return runGuarded(out_error, [&]() {
++        engineFor(handle)->storePut(name, copyVector(data, data_len));
++    });
++}
++
++int32_t macadi_store_files_json(
++    macadi_handle *handle,
++    char **out_json,
++    char **out_error
++) {
++    clearOutput(out_json);
++    return runGuarded(out_error, [&]() {
++        const auto files = engineFor(handle)->storeFiles();
++        std::string json = "{\"files\":[";
++        for (size_t i = 0; i < files.size(); ++i) {
++            if (i != 0) json += ",";
++            json += "{\"name\":\"";
++            json += jsonEscape(files[i].first);
++            json += "\",\"data\":\"";
++            json += base64_encode(files[i].second.data(), files[i].second.size());
++            json += "\"}";
++        }
++        json += "]}";
++        writeAllocatedString(out_json, json);
++    });
++}
++
++int32_t macadi_headers_json(
++    macadi_handle *handle,
++    int64_t ds_id,
++    char **out_json,
++    char **out_error
++) {
++    clearOutput(out_json);
++    return runGuarded(out_error, [&]() {
++        const macadi::Headers headers = engineFor(handle)->headers(ds_id);
++        std::string json = "{\"mid\":\"";
++        json += base64_encode(headers.mid.data(), headers.mid.size());
++        json += "\",\"otp\":\"";
++        json += base64_encode(headers.otp.data(), headers.otp.size());
++        json += "\",\"routing\":\"";
++        json += std::to_string(headers.routing);
++        json += "\"}";
++        writeAllocatedString(out_json, json);
++    });
++}
++
++int32_t macadi_provisioning_begin_json(
++    macadi_handle *handle,
++    int64_t ds_id,
++    const uint8_t *spim,
++    size_t spim_len,
++    char **out_json,
++    char **out_error
++) {
++    clearOutput(out_json);
++    if (!spim || spim_len == 0) {
++        setError(out_error, "SPIM buffer is empty");
++        return ANISETTE_ERR_INVALID_ARGUMENT;
++    }
++    return runGuarded(out_error, [&]() {
++        const auto started =
++            engineFor(handle)->provisioningBegin(ds_id, copyVector(spim, spim_len));
++        std::string json = "{\"cpim\":\"";
++        json += base64_encode(started.first.data(), started.first.size());
++        json += "\",\"session\":";
++        json += std::to_string(started.second);
++        json += "}";
++        writeAllocatedString(out_json, json);
++    });
++}
++
++int32_t macadi_provisioning_finish(
++    macadi_handle *handle,
++    int64_t ds_id,
++    uint32_t session,
++    const uint8_t *ptm,
++    size_t ptm_len,
++    const uint8_t *tk,
++    size_t tk_len,
++    uint64_t routing,
++    char **out_error
++) {
++    if ((!ptm && ptm_len != 0) || (!tk && tk_len != 0)) {
++        setError(out_error, "PTM/TK buffer is null");
++        return ANISETTE_ERR_INVALID_ARGUMENT;
++    }
++    return runGuarded(out_error, [&]() {
++        engineFor(handle)->provisioningFinish(
++            ds_id, session, copyVector(ptm, ptm_len), copyVector(tk, tk_len), routing);
++    });
++}
++
++int32_t macadi_provisioning_end(
++    macadi_handle *handle,
++    int64_t ds_id,
++    uint32_t session,
++    const uint8_t *ptm,
++    size_t ptm_len,
++    const uint8_t *tk,
++    size_t tk_len,
++    char **out_error
++) {
++    if ((!ptm && ptm_len != 0) || (!tk && tk_len != 0)) {
++        setError(out_error, "PTM/TK buffer is null");
++        return ANISETTE_ERR_INVALID_ARGUMENT;
++    }
++    return runGuarded(out_error, [&]() {
++        engineFor(handle)->provisioningEnd(
++            ds_id, session, copyVector(ptm, ptm_len), copyVector(tk, tk_len));
++    });
++}
++
++int32_t macadi_session_destroy(
++    macadi_handle *handle,
++    uint32_t session,
++    char **out_error
++) {
++    return runGuarded(out_error, [&]() {
++        engineFor(handle)->provisioningDestroy(session);
++    });
++}
++
++int32_t macadi_sync_json(
++    macadi_handle *handle,
++    int64_t ds_id,
++    const uint8_t *sim,
++    size_t sim_len,
++    char **out_json,
++    char **out_error
++) {
++    clearOutput(out_json);
++    if (!sim || sim_len == 0) {
++        setError(out_error, "SIM buffer is empty");
++        return ANISETTE_ERR_INVALID_ARGUMENT;
++    }
++    return runGuarded(out_error, [&]() {
++        const auto synced =
++            engineFor(handle)->sync(ds_id, copyVector(sim, sim_len));
++        std::string json = "{\"mid\":\"";
++        json += base64_encode(synced.first.data(), synced.first.size());
++        json += "\",\"srm\":\"";
++        json += base64_encode(synced.second.data(), synced.second.size());
++        json += "\"}";
++        writeAllocatedString(out_json, json);
++    });
++}
++
++int32_t macadi_update_routing(
++    macadi_handle *handle,
++    int64_t ds_id,
++    uint64_t routing,
++    char **out_error
++) {
++    return runGuarded(out_error, [&]() {
++        engineFor(handle)->updateRouting(ds_id, routing);
++    });
++}
++
++int32_t macadi_gunzip(
++    const uint8_t *source,
++    size_t source_len,
++    size_t max_output,
++    uint8_t **out_data,
++    size_t *out_len,
++    char **out_error
++) {
++    if (out_data) *out_data = nullptr;
++    if (out_len) *out_len = 0;
++    if (!source || source_len == 0 || source_len > UINT_MAX ||
++        !out_data || !out_len || max_output == 0) {
++        setError(out_error, "invalid gzip arguments");
++        return ANISETTE_ERR_INVALID_ARGUMENT;
++    }
++
++    return runGuarded(out_error, [&]() {
++        z_stream stream{};
++        stream.next_in = const_cast<Bytef *>(source);
++        stream.avail_in = static_cast<uInt>(source_len);
++
++        const int init = inflateInit2(&stream, MAX_WBITS + 16);
++        if (init != Z_OK) {
++            throw macadi::Error("zlib inflateInit2 failed");
++        }
++
++        std::vector<uint8_t> output;
++        output.reserve(std::min<size_t>(max_output, 6u * 1024u * 1024u));
++        uint8_t chunk[64 * 1024];
++        int status = Z_OK;
++
++        try {
++            do {
++                stream.next_out = chunk;
++                stream.avail_out = sizeof(chunk);
++                status = inflate(&stream, Z_NO_FLUSH);
++                if (status != Z_OK && status != Z_STREAM_END) {
++                    const char *detail = stream.msg ? stream.msg : zError(status);
++                    throw macadi::Error(std::string("zlib inflate failed: ") +
++                                        (detail ? detail : "unknown error"));
++                }
++
++                const size_t produced = sizeof(chunk) - stream.avail_out;
++                if (produced > max_output - output.size()) {
++                    throw macadi::Error("decompressed payload exceeds the configured limit");
++                }
++                output.insert(output.end(), chunk, chunk + produced);
++
++                if (status == Z_OK && stream.avail_in == 0 && produced == 0) {
++                    throw macadi::Error("truncated gzip stream");
++                }
++            } while (status != Z_STREAM_END);
++
++            if (stream.avail_in != 0) {
++                throw macadi::Error("trailing bytes after the gzip stream");
++            }
++        } catch (...) {
++            inflateEnd(&stream);
++            throw;
++        }
++        inflateEnd(&stream);
++
++        if (output.empty()) {
++            *out_data = nullptr;
++            *out_len = 0;
++            return;
++        }
++        auto *buffer = static_cast<uint8_t *>(std::malloc(output.size()));
++        if (!buffer) {
++            throw macadi::Error("out of memory while decompressing payload");
++        }
++        std::memcpy(buffer, output.data(), output.size());
++        *out_data = buffer;
++        *out_len = output.size();
++    });
++}
++
++}  // extern "C"
+diff --git a/Sources/MacCoreADI.swift b/Sources/MacCoreADI.swift
+new file mode 100644
+index 0000000..17a81aa
+--- /dev/null
++++ b/Sources/MacCoreADI.swift
+@@ -0,0 +1,450 @@
++//
++//  MacCoreADI.swift
++//  AnisetteKit
++//
++//  Swift wrapper around Apple's x86_64 macOS CoreADI running under Unicorn TCI.
++//
++
++import Foundation
++import anisette_core
++
++public struct MacCoreADIHeaders: Sendable, Equatable {
++    public let machineID: Data
++    public let oneTimePassword: Data
++    public let routing: UInt64
++
++    public init(machineID: Data, oneTimePassword: Data, routing: UInt64) {
++        self.machineID = machineID
++        self.oneTimePassword = oneTimePassword
++        self.routing = routing
++    }
++}
++
++public struct MacCoreADIProvisioningStart: Sendable, Equatable {
++    public let cpim: Data
++    public let session: UInt32
++
++    public init(cpim: Data, session: UInt32) {
++        self.cpim = cpim
++        self.session = session
++    }
++}
++
++public struct MacCoreADISyncResult: Sendable, Equatable {
++    public let machineID: Data
++    public let srm: Data
++
++    public init(machineID: Data, srm: Data) {
++        self.machineID = machineID
++        self.srm = srm
++    }
++}
++
++public final class MacCoreADI: @unchecked Sendable {
++    private static let notProvisionedCode: Int32 = -45061
++    private static let alreadyProvisionedCode: Int32 = -8
++
++    private let lock = NSLock()
++    private var handle: OpaquePointer?
++
++    public init(image: Data, dispatchOffset: UInt64) throws {
++        guard !image.isEmpty, dispatchOffset != 0 else {
++            throw AnisetteError.macCoreADIError(reason: "CoreADI image or dispatch offset is invalid")
++        }
++
++        var opened: OpaquePointer?
++        var error: UnsafeMutablePointer<CChar>?
++        let status = image.withUnsafeBytes { raw -> Int32 in
++            guard let base = raw.bindMemory(to: UInt8.self).baseAddress else {
++                return -1
++            }
++            return macadi_open(base, raw.count, dispatchOffset, &opened, &error)
++        }
++        defer { free_c_string(error) }
++
++        guard status == 0, let opened else {
++            throw Self.makeError(code: status, message: error)
++        }
++        self.handle = opened
++    }
++
++    deinit {
++        if let handle {
++            macadi_close(handle)
++        }
++    }
++
++    public func close() {
++        lock.lock()
++        defer { lock.unlock() }
++        if let handle {
++            macadi_close(handle)
++            self.handle = nil
++        }
++    }
++
++    public func setHostUUID(_ uuid: Data) throws {
++        guard uuid.count == 16 else {
++            throw AnisetteError.macCoreADIError(reason: "A host UUID must contain exactly 16 bytes")
++        }
++        try withLockedHandle { handle in
++            var error: UnsafeMutablePointer<CChar>?
++            let status = uuid.withUnsafeBytes { raw -> Int32 in
++                guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return -1 }
++                return macadi_set_host_uuid(handle, base, &error)
++            }
++            defer { free_c_string(error) }
++            if status != 0 {
++                throw Self.makeError(code: status, message: error)
++            }
++        }
++    }
++
++    public func storePut(name: String, data: Data) throws {
++        guard !name.isEmpty, !name.contains("\0") else {
++            throw AnisetteError.macCoreADIError(reason: "Invalid CoreADI store file name")
++        }
++        try withLockedHandle { handle in
++            var error: UnsafeMutablePointer<CChar>?
++            let status = name.withCString { namePointer in
++                data.withUnsafeBytes { raw -> Int32 in
++                    macadi_store_put(
++                        handle,
++                        namePointer,
++                        raw.bindMemory(to: UInt8.self).baseAddress,
++                        raw.count,
++                        &error
++                    )
++                }
++            }
++            defer { free_c_string(error) }
++            if status != 0 {
++                throw Self.makeError(code: status, message: error)
++            }
++        }
++    }
++
++    public func storeFiles() throws -> [(name: String, data: Data)] {
++        try withLockedHandle { handle in
++            var jsonPointer: UnsafeMutablePointer<CChar>?
++            var error: UnsafeMutablePointer<CChar>?
++            let status = macadi_store_files_json(handle, &jsonPointer, &error)
++            defer {
++                free_c_string(jsonPointer)
++                free_c_string(error)
++            }
++            if status != 0 {
++                throw Self.makeError(code: status, message: error)
++            }
++            guard let jsonPointer else {
++                throw AnisetteError.macCoreADIError(reason: "Native store export returned no data")
++            }
++
++            struct WireFiles: Decodable {
++                struct File: Decodable {
++                    let name: String
++                    let data: String
++                }
++
++                let files: [File]
++            }
++
++            let decoded = try JSONDecoder().decode(
++                WireFiles.self,
++                from: Data(String(cString: jsonPointer).utf8)
++            )
++            return try decoded.files.map { file in
++                guard let bytes = Data(base64Encoded: file.data) else {
++                    throw AnisetteError.macCoreADIError(
++                        reason: "Native store export contained invalid base64 for \(file.name)"
++                    )
++                }
++                return (name: file.name, data: bytes)
++            }
++        }
++    }
++
++    public func headers(dsID: Int64 = -2) throws -> MacCoreADIHeaders {
++        try withLockedHandle { handle in
++            var jsonPointer: UnsafeMutablePointer<CChar>?
++            var error: UnsafeMutablePointer<CChar>?
++            let status = macadi_headers_json(handle, dsID, &jsonPointer, &error)
++            defer {
++                free_c_string(jsonPointer)
++                free_c_string(error)
++            }
++            if status != 0 {
++                if status == Self.notProvisionedCode {
++                    throw AnisetteError.macCoreADINotProvisioned
++                }
++                throw Self.makeError(code: status, message: error)
++            }
++            guard let jsonPointer else {
++                throw AnisetteError.macCoreADIError(reason: "Native header request returned no data")
++            }
++
++            struct WireHeaders: Decodable {
++                let mid: String
++                let otp: String
++                let routing: String
++            }
++
++            let decoded = try JSONDecoder().decode(
++                WireHeaders.self,
++                from: Data(String(cString: jsonPointer).utf8)
++            )
++            guard let mid = Data(base64Encoded: decoded.mid),
++                  let otp = Data(base64Encoded: decoded.otp),
++                  let routing = UInt64(decoded.routing) else {
++                throw AnisetteError.macCoreADIError(reason: "Native header response was malformed")
++            }
++            return MacCoreADIHeaders(machineID: mid, oneTimePassword: otp, routing: routing)
++        }
++    }
++
++    public func provisioningBegin(
++        dsID: Int64 = -2,
++        spim: Data
++    ) throws -> MacCoreADIProvisioningStart {
++        guard !spim.isEmpty else {
++            throw AnisetteError.macCoreADIError(reason: "SPIM is empty")
++        }
++        return try withLockedHandle { handle in
++            var jsonPointer: UnsafeMutablePointer<CChar>?
++            var error: UnsafeMutablePointer<CChar>?
++            let status = spim.withUnsafeBytes { raw -> Int32 in
++                macadi_provisioning_begin_json(
++                    handle,
++                    dsID,
++                    raw.bindMemory(to: UInt8.self).baseAddress,
++                    raw.count,
++                    &jsonPointer,
++                    &error
++                )
++            }
++            defer {
++                free_c_string(jsonPointer)
++                free_c_string(error)
++            }
++            if status != 0 {
++                throw Self.makeError(code: status, message: error)
++            }
++            guard let jsonPointer else {
++                throw AnisetteError.macCoreADIError(
++                    reason: "Native provisioning start returned no data"
++                )
++            }
++
++            struct WireStart: Decodable {
++                let cpim: String
++                let session: UInt32
++            }
++
++            let decoded = try JSONDecoder().decode(
++                WireStart.self,
++                from: Data(String(cString: jsonPointer).utf8)
++            )
++            guard let cpim = Data(base64Encoded: decoded.cpim), !cpim.isEmpty else {
++                throw AnisetteError.macCoreADIError(
++                    reason: "Native provisioning start returned invalid CPIM"
++                )
++            }
++            return MacCoreADIProvisioningStart(cpim: cpim, session: decoded.session)
++        }
++    }
++
++    public func provisioningFinish(
++        dsID: Int64 = -2,
++        session: UInt32,
++        ptm: Data,
++        tk: Data,
++        routing: UInt64
++    ) throws {
++        try withLockedHandle { handle in
++            var error: UnsafeMutablePointer<CChar>?
++            let status = ptm.withUnsafeBytes { ptmRaw -> Int32 in
++                tk.withUnsafeBytes { tkRaw -> Int32 in
++                    macadi_provisioning_finish(
++                        handle,
++                        dsID,
++                        session,
++                        ptmRaw.bindMemory(to: UInt8.self).baseAddress,
++                        ptmRaw.count,
++                        tkRaw.bindMemory(to: UInt8.self).baseAddress,
++                        tkRaw.count,
++                        routing,
++                        &error
++                    )
++                }
++            }
++            defer { free_c_string(error) }
++            if status != 0 {
++                throw Self.makeError(code: status, message: error)
++            }
++        }
++    }
++
++    public func provisioningEnd(
++        dsID: Int64 = -2,
++        session: UInt32,
++        ptm: Data,
++        tk: Data
++    ) throws {
++        try withLockedHandle { handle in
++            var error: UnsafeMutablePointer<CChar>?
++            let status = ptm.withUnsafeBytes { ptmRaw -> Int32 in
++                tk.withUnsafeBytes { tkRaw -> Int32 in
++                    macadi_provisioning_end(
++                        handle,
++                        dsID,
++                        session,
++                        ptmRaw.bindMemory(to: UInt8.self).baseAddress,
++                        ptmRaw.count,
++                        tkRaw.bindMemory(to: UInt8.self).baseAddress,
++                        tkRaw.count,
++                        &error
++                    )
++                }
++            }
++            defer { free_c_string(error) }
++            if status != 0 {
++                throw Self.makeError(code: status, message: error)
++            }
++        }
++    }
++
++    public func provisioningDestroy(session: UInt32) throws {
++        try withLockedHandle { handle in
++            var error: UnsafeMutablePointer<CChar>?
++            let status = macadi_session_destroy(handle, session, &error)
++            defer { free_c_string(error) }
++            if status != 0 {
++                throw Self.makeError(code: status, message: error)
++            }
++        }
++    }
++
++    public func sync(dsID: Int64 = -2, sim: Data) throws -> MacCoreADISyncResult {
++        guard !sim.isEmpty else {
++            throw AnisetteError.macCoreADIError(reason: "SIM is empty")
++        }
++        return try withLockedHandle { handle in
++            var jsonPointer: UnsafeMutablePointer<CChar>?
++            var error: UnsafeMutablePointer<CChar>?
++            let status = sim.withUnsafeBytes { raw -> Int32 in
++                macadi_sync_json(
++                    handle,
++                    dsID,
++                    raw.bindMemory(to: UInt8.self).baseAddress,
++                    raw.count,
++                    &jsonPointer,
++                    &error
++                )
++            }
++            defer {
++                free_c_string(jsonPointer)
++                free_c_string(error)
++            }
++            if status != 0 {
++                throw Self.makeError(code: status, message: error)
++            }
++            guard let jsonPointer else {
++                throw AnisetteError.macCoreADIError(
++                    reason: "Native resync returned no data"
++                )
++            }
++
++            struct WireSync: Decodable {
++                let mid: String
++                let srm: String
++            }
++
++            let decoded = try JSONDecoder().decode(
++                WireSync.self,
++                from: Data(String(cString: jsonPointer).utf8)
++            )
++            guard let mid = Data(base64Encoded: decoded.mid),
++                  let srm = Data(base64Encoded: decoded.srm),
++                  !mid.isEmpty,
++                  !srm.isEmpty else {
++                throw AnisetteError.macCoreADIError(
++                    reason: "Native resync returned an empty MID or SRM"
++                )
++            }
++            return MacCoreADISyncResult(machineID: mid, srm: srm)
++        }
++    }
++
++    public func updateRouting(dsID: Int64 = -2, routing: UInt64) throws {
++        try withLockedHandle { handle in
++            var error: UnsafeMutablePointer<CChar>?
++            let status = macadi_update_routing(handle, dsID, routing, &error)
++            defer { free_c_string(error) }
++            if status != 0 {
++                throw Self.makeError(code: status, message: error)
++            }
++        }
++    }
++
++    public static func gunzip(_ source: Data, maxOutput: Int = 64 * 1024 * 1024) throws -> Data {
++        guard !source.isEmpty, maxOutput > 0 else {
++            throw AnisetteError.gunzipFailed(reason: "Input or output limit is empty")
++        }
++
++        var output: UnsafeMutablePointer<UInt8>?
++        var outputLength = 0
++        var error: UnsafeMutablePointer<CChar>?
++        let status = source.withUnsafeBytes { raw -> Int32 in
++            macadi_gunzip(
++                raw.bindMemory(to: UInt8.self).baseAddress,
++                raw.count,
++                maxOutput,
++                &output,
++                &outputLength,
++                &error
++            )
++        }
++        defer {
++            free_c_string(error)
++            if let output {
++                macadi_free(UnsafeMutableRawPointer(output))
++            }
++        }
++
++        guard status == 0 else {
++            let message = error.map { String(cString: $0) } ?? "unknown zlib error"
++            throw AnisetteError.gunzipFailed(reason: message)
++        }
++        guard let output, outputLength > 0 else {
++            return Data()
++        }
++        return Data(bytes: output, count: outputLength)
++    }
++
++    private func withLockedHandle<T>(_ body: (OpaquePointer) throws -> T) throws -> T {
++        lock.lock()
++        defer { lock.unlock() }
++        guard let handle else {
++            throw AnisetteError.macCoreADIError(reason: "CoreADI engine is closed")
++        }
++        return try body(handle)
++    }
++
++    private static func makeError(
++        code: Int32,
++        message: UnsafeMutablePointer<CChar>?
++    ) -> AnisetteError {
++        let detail = message.map { String(cString: $0) }
++            ?? "native error \(code)"
++        if code == notProvisionedCode {
++            return .macCoreADINotProvisioned
++        }
++        if code == alreadyProvisionedCode {
++            return .macCoreADIAlreadyProvisioned
++        }
++        if code <= -45001 {
++            return .adiError(code: code, description: detail)
++        }
++        return .macCoreADIError(reason: detail)
++    }
++}

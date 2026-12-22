@@ -1,0 +1,191 @@
+diff --git a/AltStore.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved b/AltStore.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved
+index b9cf3952..cca91116 100644
+--- a/AltStore.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved
++++ b/AltStore.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved
+@@ -1,15 +1,6 @@
+ {
+   "originHash" : "7f482fba8fa6b0b7ca118621a37366c67b88dd615017766ff3bbb30980f2eda6",
+   "pins" : [
+-    {
+-      "identity" : "anisettekit",
+-      "kind" : "remoteSourceControl",
+-      "location" : "https://github.com/mahee96/AnisetteKit.git",
+-      "state" : {
+-        "branch" : "main",
+-        "revision" : "db8b41022697b6c19be8a5f01a1ce834145a2a26"
+-      }
+-    },
+     {
+       "identity" : "codesignkit",
+       "kind" : "remoteSourceControl",
+diff --git a/Dependencies/SideSign b/Dependencies/SideSign
+--- a/Dependencies/SideSign
++++ b/Dependencies/SideSign
+@@ -1 +1 @@
+-Subproject commit 752d1ef602aa792a432ffa1e71646dc1ecf7363c
++Subproject commit 752d1ef602aa792a432ffa1e71646dc1ecf7363c-dirty
+diff --git a/SideStore/Core/Anisette/AnisetteProvider.swift b/SideStore/Core/Anisette/AnisetteProvider.swift
+index bd628606..4c76b789 100644
+--- a/SideStore/Core/Anisette/AnisetteProvider.swift
++++ b/SideStore/Core/Anisette/AnisetteProvider.swift
+@@ -13,9 +13,13 @@ enum AnisetteProvider {
+     static func fetch(handler: AnisetteServerHandler? = nil) async throws -> ALTAnisetteData {
+         if UserDefaults.standard.useOnDeviceAnisette {
+             debugLog("[AnisetteProvider] Fetching anisette via On-Device Anisette (ODA)...")
++            DeveloperPortal.shared.resyncHandler = { sim in
++                try await OnDeviceAnisetteManager.shared.answerResync(simBase64: sim)
++            }
+             return try await OnDeviceAnisetteManager.shared.fetchAnisetteData()
+         } else {
+             debugLog("[AnisetteProvider] Fetching anisette via remote server...")
++            DeveloperPortal.shared.resyncHandler = nil
+             return try await fetchRemote(handler: handler)
+         }
+     }
+diff --git a/SideStore/Core/Anisette/OnDeviceAnisetteManager.swift b/SideStore/Core/Anisette/OnDeviceAnisetteManager.swift
+index 03cc6507..7a3d1fe2 100644
+--- a/SideStore/Core/Anisette/OnDeviceAnisetteManager.swift
++++ b/SideStore/Core/Anisette/OnDeviceAnisetteManager.swift
+@@ -13,10 +13,11 @@ import SideSign
+ public actor OnDeviceAnisetteManager {
+     public static let shared = OnDeviceAnisetteManager()
+ 
+-    private let provider: AnisetteDataManager
++    private nonisolated let baseDirectory: URL
++    private nonisolated let macODAProvider: MacODAProvider
+ 
+     private init() {
+-        let baseDir: URL?
++        let baseDir: URL
+         if let sharedDir = FileManager.default.altstoreSharedDirectory {
+             baseDir = sharedDir.appendingPathComponent(AppConstants.Anisette.hiddenBaseDirectoryName, isDirectory: true)
+         } else {
+@@ -24,61 +25,46 @@ public actor OnDeviceAnisetteManager {
+                 .appendingPathComponent(AppConstants.Anisette.appSupportSubdirectory, isDirectory: true)
+                 .appendingPathComponent(AppConstants.Anisette.hiddenBaseDirectoryName, isDirectory: true)
+         }
+-        self.provider = AnisetteDataManager(baseDirectory: baseDir)
++        self.baseDirectory = baseDir
++        self.macODAProvider = MacODAProvider(baseDirectory: baseDir)
+     }
+ 
+     public nonisolated var baseAnisetteDirectory: URL? {
+-        provider.baseAnisetteDirectory
++        baseDirectory
+     }
+ 
+     public nonisolated var librariesDirectory: URL? {
+-        provider.libsDir
++        macODAProvider.librariesDirectory
+     }
+ 
+     public nonisolated var provisioningDirectory: URL? {
+-        provider.provisioningDir
++        macODAProvider.provisioningDirectory
+     }
+ 
+     public func isReady() async -> Bool {
+-        provider.isReady()
++        await macODAProvider.isReady()
+     }
+ 
+     public func fetchAnisetteData() async throws -> ALTAnisetteData {
+-        debugLog("[OnDeviceAnisetteManager] [Fetch] Fetching on-device Anisette headers...")
+-
+-        let identifierUUID = await AnisetteConfigManager.shared.resolveDeviceIdentifier()
+-
+-        var existingAdiPbData: Data? = nil
+-        if let base64Blob = AnisetteConfigManager.shared.anisetteAdiBlob,
+-           let decoded = Data(base64Encoded: base64Blob, options: .ignoreUnknownCharacters),
+-           !decoded.isEmpty {
+-            existingAdiPbData = decoded
+-            debugLog("[OnDeviceAnisetteManager] [Fetch] Reusing existing adi.pb from Keychain (\(decoded.count) bytes)")
+-        } else {
+-            debugLog("[OnDeviceAnisetteManager] [Fetch] No existing adi.pb in Keychain -> local in-memory provisioning will be performed")
+-        }
+-
+-        let headers = await AnisetteConfigManager.shared.makeRequestHeaders()
+-
+-        let sourceURLString = UserDefaults.standard.menuAnisetteList.isEmpty ? AnisetteServersManager.defaultSource : UserDefaults.standard.menuAnisetteList
+-        let sourceURL = URL(string: sourceURLString) ?? AppConstants.Anisette.defaultODAMetadataURL
+-        let fallbackURL = AppConstants.Anisette.defaultODAMetadataURL
+-
+-        let mode = AnisetteMode.remoteODA(sourceURL: sourceURL, fallbackURL: fallbackURL)
+-
+-        let (anisetteData, newAdiPb) = try await provider.fetchAnisetteData(
+-            mode: mode,
+-            identifier: identifierUUID,
+-            existingAdiBlob: existingAdiPbData,
+-            headers: headers
+-        )
+-
+-        if let freshBlob = newAdiPb {
+-            AnisetteConfigManager.shared.anisetteAdiBlob = freshBlob.base64EncodedString()
+-            debugLog("[OnDeviceAnisetteManager] [Fetch] Fresh local provisioning completed -> saved new adi.pb (\(freshBlob.count) bytes) to Keychain")
++        debugLog("[OnDeviceAnisetteManager] [Fetch] Generating macOS CoreADI headers...")
++        DeveloperPortal.shared.resyncHandler = { [provider = macODAProvider] sim in
++            try await provider.answerResync(simBase64: sim)
+         }
++        let anisetteData = try await macODAProvider.fetchAnisetteData()
++        debugLog("[OnDeviceAnisetteManager] [Fetch] Generated macOS CoreADI headers successfully.")
++        return anisetteData
++    }
+ 
+-        debugLog("[OnDeviceAnisetteManager] [Fetch] SUCCESS: AnisetteData generated successfully.")
++    public func answerResync(simBase64: String) async throws -> ALTAnisetteData {
++        debugLog("[OnDeviceAnisetteManager] [Resync] Answering Apple anisette resync challenge...")
++        let anisetteData = try await macODAProvider.answerResync(simBase64: simBase64)
++        debugLog("[OnDeviceAnisetteManager] [Resync] Generated fresh macOS CoreADI headers.")
+         return anisetteData
+     }
++
++    public func reset() async throws {
++        debugLog("[OnDeviceAnisetteManager] [Reset] Clearing macOS CoreADI identity and store...")
++        try await macODAProvider.resetProvisioningState()
++        debugLog("[OnDeviceAnisetteManager] [Reset] Cleared macOS CoreADI identity and store.")
++    }
+ }
+diff --git a/SideStore/Core/Auth/AuthManager.swift b/SideStore/Core/Auth/AuthManager.swift
+index c426783d..419b7ae3 100644
+--- a/SideStore/Core/Auth/AuthManager.swift
++++ b/SideStore/Core/Auth/AuthManager.swift
+@@ -82,6 +82,14 @@ public final class AuthManager: @unchecked Sendable {
+         Keychain.shared.clearSignInInfo(keepAnisetteData: keepAnisetteData)
+         debugLog("[AuthManager] Cleared sign-in info from keychain.")
+ 
++        if !keepAnisetteData {
++            do {
++                try await OnDeviceAnisetteManager.shared.reset()
++            } catch {
++                debugLog("[AuthManager] Failed to reset on-device macOS CoreADI state: \(error.localizedDescription)")
++            }
++        }
++
+         if !keepAnisetteHeaders {
+             debugLog("[AuthManager] Resetting Anisette header customizations to defaults.")
+             AnisetteConfigManager.shared.resetToDefaults()
+diff --git a/SideStore/Views/Settings/Advanced/UserCustomizations/UserCustomizationsView.swift b/SideStore/Views/Settings/Advanced/UserCustomizations/UserCustomizationsView.swift
+index 6d6a7232..4848c2b1 100644
+--- a/SideStore/Views/Settings/Advanced/UserCustomizations/UserCustomizationsView.swift
++++ b/SideStore/Views/Settings/Advanced/UserCustomizations/UserCustomizationsView.swift
+@@ -1035,7 +1035,7 @@ struct UserCustomizationsView: View {
+         guard let top = UIApplication.shared.topViewController() else { return }
+         let alertController = UIAlertController(
+             title: NSLocalizedString("Reset adi.pb", comment: ""),
+-            message: NSLocalizedString("This will sign you out of Apple ID in SideStore and clear the provisioned adi.pb data from your Keychain. Your active signing certificate will be preserved.", comment: ""),
++            message: NSLocalizedString("This will sign you out of Apple ID in SideStore and clear the provisioned adi.pb data from your Keychain, plus the on-device macOS CoreADI identity and store. Your active signing certificate will be preserved.", comment: ""),
+             preferredStyle: .alert
+         )
+         let contentVC = ResetAdiAlertViewController()
+@@ -1050,9 +1050,9 @@ struct UserCustomizationsView: View {
+                 if let topVC = UIApplication.shared.topViewController() {
+                     let detail = keepHeaders
+                         ? NSLocalizedString("Signed out of Apple ID. You can now sign back in with fresh provisioning.", comment: "")
+-                        : NSLocalizedString("Signed out of Apple ID. Reset adi.pb and header configs to defaults.", comment: "")
++                        : NSLocalizedString("Signed out of Apple ID. Reset adi.pb, on-device CoreADI state, and header configs to defaults.", comment: "")
+                     ToastView(
+-                        text: NSLocalizedString("Cleared adi.pb!", comment: ""),
++                        text: NSLocalizedString("Cleared adi.pb and CoreADI state!", comment: ""),
+                         detailText: detail
+                     ).show(in: topVC)
+                 }

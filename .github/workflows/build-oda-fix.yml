@@ -1,0 +1,65 @@
+name: Build LiveContainer+SideStore ODA Fix
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+jobs:
+  build:
+    runs-on: xcode-27
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Select Xcode
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: "27.2"
+
+      - name: Install packaging tools
+        run: brew install ldid wget
+
+      - name: Install local AnisetteKit into SideStore tree
+        run: |
+          rm -rf source/LiveContainer-SideStore/Dependencies/AnisetteKit
+          cp -R source/AnisetteKit source/LiveContainer-SideStore/Dependencies/AnisetteKit
+
+      - name: Run SideSign tests
+        run: |
+          cd source/LiveContainer-SideStore/Dependencies/SideSign
+          swift test
+
+      - name: Build SideStore
+        run: |
+          cd source/LiveContainer-SideStore
+          make build fakesign ipa
+
+      - name: Build LiveContainer
+        run: |
+          cd source/LiveContainer
+          xcodebuild archive \
+            -archivePath archive \
+            -scheme LiveContainer \
+            -project LiveContainer.xcodeproj \
+            -sdk iphoneos \
+            -arch arm64 \
+            -configuration Release
+
+      - name: Combine LiveContainer + SideStore
+        env:
+          SIDESTORE_IPA: ${{ github.workspace }}/source/LiveContainer-SideStore/SideStore.ipa
+        run: |
+          cd source/LiveContainer
+          scheme=LiveContainer \
+          archive_path=archive \
+          SIDESTORE_IPA="$SIDESTORE_IPA" \
+          sh .github/build_github.sh
+
+      - name: Upload fixed IPA
+        uses: actions/upload-artifact@v7
+        with:
+          name: LiveContainer+SideStore-oda-fix
+          path: source/LiveContainer/LiveContainer+SideStore.ipa
+          if-no-files-found: error
