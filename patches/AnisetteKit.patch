@@ -1,140 +1,3 @@
-diff --git a/Native/anisette_base.cpp b/Native/anisette_base.cpp
-index edaeeb5..a2e83a8 100644
---- a/Native/anisette_base.cpp
-+++ b/Native/anisette_base.cpp
-@@ -44,6 +44,9 @@ const char* get_anisette_error_description(int32_t code) {
-         case ANISETTE_ERR_SYMBOL_MISSING:          return "Required ADI symbol missing";
-         case ANISETTE_ERR_READ_FILE_FAILED:        return "Failed to read generated file";
-         case ANISETTE_ERR_INVALID_JSON_RESPONSE:   return "Failed to parse response JSON";
-+        case ANISETTE_ERR_GUNZIP_FAILED:           return "Failed to decompress gzip data";
-+        case ANISETTE_ERR_MACADI_ENGINE_FAILED:    return "macOS CoreADI emulation failed";
-+        case ANISETTE_ERR_MACADI_ALREADY_PROVISIONED: return "macOS CoreADI machine is already provisioned";
-         case ADI_ERR_INVALID_PARAMS:               return "Invalid ADI parameters (-45001)";
-         case ADI_ERR_INVALID_PARAMS_DECIPHER:      return "Invalid ADI decipher params (-45002)";
-         case ADI_ERR_INVALID_TRUST_KEY:            return "Invalid ADI trust key (-45003)";
-diff --git a/Native/include/anisette_core.h b/Native/include/anisette_core.h
-index 001071b..7696f2f 100644
---- a/Native/include/anisette_core.h
-+++ b/Native/include/anisette_core.h
-@@ -10,6 +10,7 @@
- #define ANISETTE_CORE_H
- 
- #include <stdint.h>
-+#include "macadi_core.h"
- 
- #ifdef __cplusplus
- extern "C" {
-@@ -22,6 +23,9 @@ typedef enum {
-     ANISETTE_ERR_SYMBOL_MISSING            = -3,
-     ANISETTE_ERR_READ_FILE_FAILED          = -4,
-     ANISETTE_ERR_INVALID_JSON_RESPONSE     = -5,
-+    ANISETTE_ERR_GUNZIP_FAILED             = -6,
-+    ANISETTE_ERR_MACADI_ENGINE_FAILED      = -7,
-+    ANISETTE_ERR_MACADI_ALREADY_PROVISIONED = -8,
- 
-     ADI_ERR_INVALID_PARAMS                 = -45001,
-     ADI_ERR_INVALID_PARAMS_DECIPHER        = -45002,
-diff --git a/Package.swift b/Package.swift
-index a28fba2..2b2cc85 100644
---- a/Package.swift
-+++ b/Package.swift
-@@ -13,19 +13,21 @@ import PackageDescription
- let unicornBinaryTargets: [Target] = [
-     .binaryTarget(
-         name: "Unicorn",
--        url: "https://github.com/mahee96/unicorn/releases/download/2.1.4-xcf-a53ddc9/Unicorn.xcframework.zip#AnisetteKit",
--        checksum: "52e4ac9e2d704c4941adc2c381df8706aabf673dc843611a90b33ad349d562db"
-+        path: "Vendor/UnicornTCI.xcframework"
-     )
- ]
- let unicornCoreDependencies: [Target.Dependency] = [
-     "Unicorn"
- ]
--let unicornLinkerSettings: [LinkerSetting] = []
-+let unicornLinkerSettings: [LinkerSetting] = [
-+    .linkedLibrary("z")
-+]
- #else
- let unicornBinaryTargets: [Target] = []
- let unicornCoreDependencies: [Target.Dependency] = []
- let unicornLinkerSettings: [LinkerSetting] = [
--    .linkedLibrary("unicorn")
-+    .linkedLibrary("unicorn"),
-+    .linkedLibrary("z")
- ]
- #endif
- 
-@@ -50,6 +52,10 @@ let package = Package(
-             cSettings: [
-                 .headerSearchPath(".")
-             ],
-+            cxxSettings: [
-+                .headerSearchPath("."),
-+                .headerSearchPath("../Vendor/UnicornTCI.xcframework/ios-arm64/Headers")
-+            ],
-             linkerSettings: unicornLinkerSettings
-         ),
-         .target(
-@@ -62,6 +68,7 @@ let package = Package(
-                 "Package.swift",
-                 "Native", 
-                 "Tests",
-+                "Vendor",
-                 "README.md",
-                 "LICENSE"
-             ],
-diff --git a/Sources/AnisetteError.swift b/Sources/AnisetteError.swift
-index a8ad306..3b18dd7 100644
---- a/Sources/AnisetteError.swift
-+++ b/Sources/AnisetteError.swift
-@@ -17,6 +17,10 @@ public enum AnisetteError: LocalizedError, Equatable, Sendable {
-     case adiError(code: Int32, description: String)
-     case librariesNotFound(reason: String)
-     case httpError(statusCode: Int, message: String)
-+    case macCoreADINotProvisioned
-+    case macCoreADIAlreadyProvisioned
-+    case macCoreADIError(reason: String)
-+    case gunzipFailed(reason: String)
- 
-     public var errorDescription: String? {
-         switch self {
-@@ -36,6 +40,14 @@ public enum AnisetteError: LocalizedError, Equatable, Sendable {
-             return "ADI libraries missing: \(reason)"
-         case .httpError(let statusCode, let message):
-             return "HTTP error (\(statusCode)): \(message)"
-+        case .macCoreADINotProvisioned:
-+            return "The macOS CoreADI machine is not provisioned."
-+        case .macCoreADIAlreadyProvisioned:
-+            return "The macOS CoreADI machine is already provisioned."
-+        case .macCoreADIError(let reason):
-+            return "macOS CoreADI error: \(reason)"
-+        case .gunzipFailed(let reason):
-+            return "Gzip decompression failed: \(reason)"
-         }
-     }
- }
-diff --git a/Sources/Constants.swift b/Sources/Constants.swift
-index a3acb92..e98dd8b 100644
---- a/Sources/Constants.swift
-+++ b/Sources/Constants.swift
-@@ -9,8 +9,8 @@
- import Foundation
- 
- public enum AnisetteConstants {
--    public static let defaultClientInfo     = "<MacBookPro18,3> <macOS;26.6;25F84> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
--    public static let defaultUserAgent      = "AuthKit/1 (Macintosh; OS X 26.6) (com.apple.akd/1.0)"
-+    public static let defaultClientInfo     = "<MacBookPro13,2> <Mac OS X;13.1;22C65> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
-+    public static let defaultUserAgent      = "akd/1.0 CFNetwork/1404.0.5 Darwin/22.3.0"
-     public static let defaultRoutingInfo    = "17106176"    // 0x01050500 default US routing code 
-     public static let defaultLocalUserID    = "0000000000000000000000000000000000000000000000000000000000000001"
-     public static let defaultSerialNumber   = "0"
-@@ -52,4 +52,4 @@ public enum AnisetteConstants {
-             "libCoreADI.so"
-         ]
-     }
--}
-\ No newline at end of file
-+}
 diff --git a/Native/MacADI/NOTICE.md b/Native/MacADI/NOTICE.md
 new file mode 100644
 index 0000000..161b4d9
@@ -1704,6 +1567,42 @@ index 0000000..ff3c363
 +};
 +
 +}  // namespace macadi
+diff --git a/Native/anisette_base.cpp b/Native/anisette_base.cpp
+index edaeeb5..a2e83a8 100644
+--- a/Native/anisette_base.cpp
++++ b/Native/anisette_base.cpp
+@@ -44,6 +44,9 @@ const char* get_anisette_error_description(int32_t code) {
+         case ANISETTE_ERR_SYMBOL_MISSING:          return "Required ADI symbol missing";
+         case ANISETTE_ERR_READ_FILE_FAILED:        return "Failed to read generated file";
+         case ANISETTE_ERR_INVALID_JSON_RESPONSE:   return "Failed to parse response JSON";
++        case ANISETTE_ERR_GUNZIP_FAILED:           return "Failed to decompress gzip data";
++        case ANISETTE_ERR_MACADI_ENGINE_FAILED:    return "macOS CoreADI emulation failed";
++        case ANISETTE_ERR_MACADI_ALREADY_PROVISIONED: return "macOS CoreADI machine is already provisioned";
+         case ADI_ERR_INVALID_PARAMS:               return "Invalid ADI parameters (-45001)";
+         case ADI_ERR_INVALID_PARAMS_DECIPHER:      return "Invalid ADI decipher params (-45002)";
+         case ADI_ERR_INVALID_TRUST_KEY:            return "Invalid ADI trust key (-45003)";
+diff --git a/Native/include/anisette_core.h b/Native/include/anisette_core.h
+index 001071b..7696f2f 100644
+--- a/Native/include/anisette_core.h
++++ b/Native/include/anisette_core.h
+@@ -10,6 +10,7 @@
+ #define ANISETTE_CORE_H
+ 
+ #include <stdint.h>
++#include "macadi_core.h"
+ 
+ #ifdef __cplusplus
+ extern "C" {
+@@ -22,6 +23,9 @@ typedef enum {
+     ANISETTE_ERR_SYMBOL_MISSING            = -3,
+     ANISETTE_ERR_READ_FILE_FAILED          = -4,
+     ANISETTE_ERR_INVALID_JSON_RESPONSE     = -5,
++    ANISETTE_ERR_GUNZIP_FAILED             = -6,
++    ANISETTE_ERR_MACADI_ENGINE_FAILED      = -7,
++    ANISETTE_ERR_MACADI_ALREADY_PROVISIONED = -8,
+ 
+     ADI_ERR_INVALID_PARAMS                 = -45001,
+     ADI_ERR_INVALID_PARAMS_DECIPHER        = -45002,
 diff --git a/Native/include/macadi_core.h b/Native/include/macadi_core.h
 new file mode 100644
 index 0000000..8e7a6b6
@@ -2257,6 +2156,107 @@ index 0000000..933e2a4
 +}
 +
 +}  // extern "C"
+diff --git a/Package.swift b/Package.swift
+index a28fba2..2b2cc85 100644
+--- a/Package.swift
++++ b/Package.swift
+@@ -13,19 +13,21 @@ import PackageDescription
+ let unicornBinaryTargets: [Target] = [
+     .binaryTarget(
+         name: "Unicorn",
+-        url: "https://github.com/mahee96/unicorn/releases/download/2.1.4-xcf-a53ddc9/Unicorn.xcframework.zip#AnisetteKit",
+-        checksum: "52e4ac9e2d704c4941adc2c381df8706aabf673dc843611a90b33ad349d562db"
++        path: "Vendor/UnicornTCI.xcframework"
+     )
+ ]
+ let unicornCoreDependencies: [Target.Dependency] = [
+     "Unicorn"
+ ]
+-let unicornLinkerSettings: [LinkerSetting] = []
++let unicornLinkerSettings: [LinkerSetting] = [
++    .linkedLibrary("z")
++]
+ #else
+ let unicornBinaryTargets: [Target] = []
+ let unicornCoreDependencies: [Target.Dependency] = []
+ let unicornLinkerSettings: [LinkerSetting] = [
+-    .linkedLibrary("unicorn")
++    .linkedLibrary("unicorn"),
++    .linkedLibrary("z")
+ ]
+ #endif
+ 
+@@ -50,6 +52,10 @@ let package = Package(
+             cSettings: [
+                 .headerSearchPath(".")
+             ],
++            cxxSettings: [
++                .headerSearchPath("."),
++                .headerSearchPath("../Vendor/UnicornTCI.xcframework/ios-arm64/Headers")
++            ],
+             linkerSettings: unicornLinkerSettings
+         ),
+         .target(
+@@ -62,6 +68,7 @@ let package = Package(
+                 "Package.swift",
+                 "Native", 
+                 "Tests",
++                "Vendor",
+                 "README.md",
+                 "LICENSE"
+             ],
+diff --git a/Sources/AnisetteError.swift b/Sources/AnisetteError.swift
+index a8ad306..3b18dd7 100644
+--- a/Sources/AnisetteError.swift
++++ b/Sources/AnisetteError.swift
+@@ -17,6 +17,10 @@ public enum AnisetteError: LocalizedError, Equatable, Sendable {
+     case adiError(code: Int32, description: String)
+     case librariesNotFound(reason: String)
+     case httpError(statusCode: Int, message: String)
++    case macCoreADINotProvisioned
++    case macCoreADIAlreadyProvisioned
++    case macCoreADIError(reason: String)
++    case gunzipFailed(reason: String)
+ 
+     public var errorDescription: String? {
+         switch self {
+@@ -36,6 +40,14 @@ public enum AnisetteError: LocalizedError, Equatable, Sendable {
+             return "ADI libraries missing: \(reason)"
+         case .httpError(let statusCode, let message):
+             return "HTTP error (\(statusCode)): \(message)"
++        case .macCoreADINotProvisioned:
++            return "The macOS CoreADI machine is not provisioned."
++        case .macCoreADIAlreadyProvisioned:
++            return "The macOS CoreADI machine is already provisioned."
++        case .macCoreADIError(let reason):
++            return "macOS CoreADI error: \(reason)"
++        case .gunzipFailed(let reason):
++            return "Gzip decompression failed: \(reason)"
+         }
+     }
+ }
+diff --git a/Sources/Constants.swift b/Sources/Constants.swift
+index a3acb92..e98dd8b 100644
+--- a/Sources/Constants.swift
++++ b/Sources/Constants.swift
+@@ -9,8 +9,8 @@
+ import Foundation
+ 
+ public enum AnisetteConstants {
+-    public static let defaultClientInfo     = "<MacBookPro18,3> <macOS;26.6;25F84> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
+-    public static let defaultUserAgent      = "AuthKit/1 (Macintosh; OS X 26.6) (com.apple.akd/1.0)"
++    public static let defaultClientInfo     = "<MacBookPro13,2> <Mac OS X;13.1;22C65> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
++    public static let defaultUserAgent      = "akd/1.0 CFNetwork/1404.0.5 Darwin/22.3.0"
+     public static let defaultRoutingInfo    = "17106176"    // 0x01050500 default US routing code 
+     public static let defaultLocalUserID    = "0000000000000000000000000000000000000000000000000000000000000001"
+     public static let defaultSerialNumber   = "0"
+@@ -52,4 +52,4 @@ public enum AnisetteConstants {
+             "libCoreADI.so"
+         ]
+     }
+-}
+\ No newline at end of file
++}
 diff --git a/Sources/MacCoreADI.swift b/Sources/MacCoreADI.swift
 new file mode 100644
 index 0000000..17a81aa

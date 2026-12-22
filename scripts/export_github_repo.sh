@@ -19,7 +19,7 @@ rsync -a \
 
 cp -R "$ROOT/patches" "$OUT/"
 cp -R "$ROOT/scripts" "$OUT/"
-cp "$ROOT/README.md" "$ROOT/BUILD.md" "$OUT/"
+cp "$ROOT/README.md" "$ROOT/BUILD.md" "$ROOT/UPSTREAM.md" "$OUT/"
 cp "$ROOT/.github/workflows/build-oda-fix.yml" "$OUT/.github/workflows/"
 
 echo "已导出干净的 GitHub 仓库目录: $OUT"

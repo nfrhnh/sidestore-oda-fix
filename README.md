@@ -73,6 +73,24 @@
 
 - 真机登录验证。IPA 结构和 SideStore 二进制中的修复字符串已检查，但需要在 iPhone 上用 iLoader 安装后实际登录确认。
 
+## 维护
+
+官方更新后不需要每次都跑测试和构建：
+
+1. 先运行 `scripts/check_upstream.sh`，只检查上游有没有动到我们补丁涉及的文件。
+2. 只有提示“触及我们的补丁文件”时，才重放补丁并运行 `scripts/test_swift_docker.sh`。
+3. 只有准备装到手机或改了打包脚本时，才导出并构建 IPA。
+
+基线提交、补丁重放步骤和 Docker Swift 6 环境说明见 `UPSTREAM.md`。
+
+## 上游反馈
+
+- SideSign #2：<https://github.com/SideStore/SideSign/issues/2#issuecomment-7961502934>
+- SideStore #1765：<https://github.com/SideStore/SideStore/issues/1765#issuecomment-7961509354>
+- SideStore #1789：<https://github.com/SideStore/SideStore/issues/1789#issuecomment-7961515699>
+- SideStore #1745：<https://github.com/SideStore/SideStore/issues/1745#issuecomment-7961521341>
+- LiveContainer #1818：<https://github.com/LiveContainer/LiveContainer/issues/1818>
+
 ## 目录
 
 - `source/AnisetteKit`：AnisetteKit 修复源码。
