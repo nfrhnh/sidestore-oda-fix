@@ -1,5 +1,5 @@
 diff --git a/.github/build_github.sh b/.github/build_github.sh
-index dfa913d..e9e9313 100644
+index dfa913d..d4155a1 100644
 --- a/.github/build_github.sh
 +++ b/.github/build_github.sh
 @@ -34,15 +34,23 @@ mv ./tmp/SideStoreSupport.framework Payload/LiveContainer.app/Frameworks
@@ -32,7 +32,15 @@ index dfa913d..e9e9313 100644
  cd ..
  
  # SideStore
-@@ -67,10 +75,10 @@ mv ./Payload/LiveContainer.app/Frameworks/SideStoreApp.framework/PlugIns/AltWidg
+@@ -56,6 +64,7 @@ cp ./.github/sidelc/LCAppInfo.plist ./Payload/LiveContainer.app/Frameworks/SideS
+ # copy intents
+ cp ./Payload/LiveContainer.app/Frameworks/SideStoreApp.framework/Intents.intentdefinition ./Payload/LiveContainer.app/
+ cp ./Payload/LiveContainer.app/Frameworks/SideStoreApp.framework/ViewApp.intentdefinition ./Payload/LiveContainer.app/
++rm -rf ./Payload/LiveContainer.app/Metadata.appintents
+ cp -r ./Payload/LiveContainer.app/Frameworks/SideStoreApp.framework/Metadata.appintents ./Payload/LiveContainer.app/Metadata.appintents
+ sed -i '' 's/9SideStore20RefreshAllAppsIntentV/16SideStoreSupport20RefreshAllAppsIntentV/g' ./Payload/LiveContainer.app/Metadata.appintents/extract.actionsdata
+ sed -i '' 's/9SideStore26RefreshAllAppsWidgetIntentV/16SideStoreSupport26RefreshAllAppsWidgetIntentV/g' ./Payload/LiveContainer.app/Metadata.appintents/extract.actionsdata
+@@ -67,10 +76,10 @@ mv ./Payload/LiveContainer.app/Frameworks/SideStoreApp.framework/PlugIns/AltWidg
  mv ./Payload/LiveContainer.app/PlugIns/LiveWidgetExtension.appex/AltWidgetExtension ./Payload/LiveContainer.app/PlugIns/LiveWidgetExtension.appex/LiveWidgetExtension
  
  # Sign
