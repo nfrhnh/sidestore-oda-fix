@@ -24,6 +24,20 @@ diff --git a/Dependencies/SideSign b/Dependencies/SideSign
 @@ -1 +1 @@
 -Subproject commit 752d1ef602aa792a432ffa1e71646dc1ecf7363c
 +Subproject commit 752d1ef602aa792a432ffa1e71646dc1ecf7363c-dirty
+diff --git a/Makefile b/Makefile
+index 70d71ab2..422412e5 100755
+--- a/Makefile
++++ b/Makefile
+@@ -256,6 +256,9 @@ fakesign-apps:
+ fakesign-sidebackup:	
+ 	@echo ''
+ 	@echo "fake-signing sidebackup even though it will get resigned, only to retain its entitlements (appGroups)"
++	@if [ ! -f SideStore.xcarchive/Products/Applications/SideStore.app/SideBackup.ipa ]; then \
++		cp build/SideBackup.ipa SideStore.xcarchive/Products/Applications/SideStore.app/SideBackup.ipa; \
++	fi
+ 	unzip -q -o SideStore.xcarchive/Products/Applications/SideStore.app/SideBackup.ipa -d SideStore.xcarchive/Products/Applications/SideStore.app/
+ 	ldid -SSideBackup/SideBackup.entitlements SideStore.xcarchive/Products/Applications/SideStore.app/Payload/SideBackup.app/SideBackup
+ 	pushd "SideStore.xcarchive/Products/Applications/SideStore.app/"  > /dev/null; \
 diff --git a/SideStore/Core/Anisette/AnisetteProvider.swift b/SideStore/Core/Anisette/AnisetteProvider.swift
 index bd628606..4c76b789 100644
 --- a/SideStore/Core/Anisette/AnisetteProvider.swift
