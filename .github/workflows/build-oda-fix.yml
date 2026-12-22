@@ -67,7 +67,7 @@ jobs:
 
   retry:
     needs: build
-    if: (failure() || cancelled()) && github.run_attempt < 3
+    if: always() && github.run_attempt < 3
     runs-on: ubuntu-latest
     steps:
       - name: Retry when no macOS runner was acquired
@@ -75,11 +75,18 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           jobs="$(gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/jobs")"
-          build_steps="$(printf '%s' "$jobs" | jq '[.jobs[] | select(.name == "build") | .steps | length] | first')"
-          if [ "$build_steps" = "0" ]; then
+          build_job="$(printf '%s' "$jobs" | jq -c '.jobs[] | select(.name == "build")')"
+          build_id="$(printf '%s' "$build_job" | jq -r '.id')"
+          build_conclusion="$(printf '%s' "$build_job" | jq -r '.conclusion')"
+          build_steps="$(printf '%s' "$build_job" | jq -r '.steps | length')"
+          echo "build id=$build_id conclusion=$build_conclusion steps=$build_steps"
+          if [ "$build_conclusion" = "success" ]; then
+            exit 0
+          fi
+          if [ "$build_steps" = "0" ] && { [ "$build_conclusion" = "cancelled" ] || [ "$build_conclusion" = "failure" ]; }; then
             echo "macOS build never acquired a runner; rerunning attempt ${{ github.run_attempt }}."
-            gh run rerun "${{ github.run_id }}" --failed
+            gh run rerun "${{ github.run_id }}" --job "$build_id"
           else
-            echo "macOS build ran steps and failed; not retrying."
+            echo "macOS build ran steps or was cancelled manually; not retrying."
             exit 1
           fi
