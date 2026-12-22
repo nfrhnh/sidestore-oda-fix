@@ -5,7 +5,7 @@ on:
 
 jobs:
   build:
-    runs-on: xcode-27-arm64
+    runs-on: macos-26-arm64
     steps:
       - name: Checkout
         uses: actions/checkout@v6
