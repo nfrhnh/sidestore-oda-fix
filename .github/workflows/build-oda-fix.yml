@@ -67,7 +67,7 @@ jobs:
 
   retry:
     needs: build
-    if: failure() && github.run_attempt < 3
+    if: (failure() || cancelled()) && github.run_attempt < 3
     runs-on: ubuntu-latest
     steps:
       - name: Retry when no macOS runner was acquired
