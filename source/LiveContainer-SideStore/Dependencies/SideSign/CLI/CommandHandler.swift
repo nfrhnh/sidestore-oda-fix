@@ -1703,14 +1703,17 @@ public enum CommandHandler {
                     case .trustedDevice:
                         options.append(("Apple Devices\(tag)", .requestTrustedDevice))
                     case .sms:
-                        let targetID = phoneNumbers.first?.id ?? "1"
-                        let phoneStr = (phoneNumbers.first?.number.isEmpty == false) ? " (\(phoneNumbers.first!.number))" : ""
-                        options.append(("Text Message (SMS)\(phoneStr)\(tag)", .requestSMS(phoneID: targetID)))
+                        guard let phone = phoneNumbers.first else { continue }
+                        let phoneStr = phone.number.isEmpty ? "" : " (\(phone.number))"
+                        options.append(("Text Message (SMS)\(phoneStr)\(tag)", .requestSMS(phoneID: phone.id)))
                     case .voice:
-                        let targetID = phoneNumbers.first?.id ?? "1"
-                        let phoneStr = (phoneNumbers.first?.number.isEmpty == false) ? " (\(phoneNumbers.first!.number))" : ""
-                        options.append(("Phone Call\(phoneStr)\(tag)", .requestVoice(phoneID: targetID)))
+                        guard let phone = phoneNumbers.first else { continue }
+                        let phoneStr = phone.number.isEmpty ? "" : " (\(phone.number))"
+                        options.append(("Phone Call\(phoneStr)\(tag)", .requestVoice(phoneID: phone.id)))
                 }
+            }
+            if phoneNumbers.isEmpty {
+                print("  Apple did not return any trusted phone numbers; only Apple Devices is available.")
             }
             for (idx, opt) in options.enumerated() {
                 print("  [\(idx + 1)] \(opt.title)")
@@ -1735,13 +1738,13 @@ public enum CommandHandler {
                     return .cancel
                 }
             }
-            guard let code = readInteractiveLine(prompt: "Enter 6-digit verification code from your Apple device (or 'p' for phone call/SMS, 'c' to cancel): "), !code.isEmpty else {
+            guard let code = readInteractiveLine(prompt: "Enter 6-digit verification code from your Apple device (or 'p' to request an SMS code, 'c' to cancel): "), !code.isEmpty else {
                 return .cancel
             }
             if code.lowercased() == "c" {
                 return .cancel
             } else if code.lowercased() == "p" {
-                return .requestSMS(phoneID: "1")
+                return .requestSMS(phoneID: "")
             } else {
                 return .verificationCode(code)
             }

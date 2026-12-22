@@ -1,3 +1,16 @@
+diff --git a/SideStore/Core/Anisette/AnisetteConfigManager.swift b/SideStore/Core/Anisette/AnisetteConfigManager.swift
+index 161f608..e2bc6b7 100644
+--- a/SideStore/Core/Anisette/AnisetteConfigManager.swift
++++ b/SideStore/Core/Anisette/AnisetteConfigManager.swift
+@@ -168,7 +168,7 @@ public actor AnisetteConfigManager {
+     }
+ 
+     public func resolvedXcodeVersion() async -> String {
+-        return loadConfig().customXcodeVersion ?? "26.0 (26A242)"
++        return loadConfig().customXcodeVersion ?? "27.0 (27A5218g)"
+     }
+     
+     public func saveConfig(_ config: AnisetteConfig) {
 diff --git a/SideStore/Core/Anisette/AnisetteProvider.swift b/SideStore/Core/Anisette/AnisetteProvider.swift
 index bd62860..4c76b78 100644
 --- a/SideStore/Core/Anisette/AnisetteProvider.swift
@@ -138,6 +151,136 @@ index c426783..419b7ae 100644
          if !keepAnisetteHeaders {
              debugLog("[AuthManager] Resetting Anisette header customizations to defaults.")
              AnisetteConfigManager.shared.resetToDefaults()
+diff --git a/SideStore/Core/Auth/SideSignConfigManager.swift b/SideStore/Core/Auth/SideSignConfigManager.swift
+index 4289e23..7d0751c 100644
+--- a/SideStore/Core/Auth/SideSignConfigManager.swift
++++ b/SideStore/Core/Auth/SideSignConfigManager.swift
+@@ -11,6 +11,11 @@ import SideSign
+ 
+ public actor SideSignConfigManager {
+     public static let shared = SideSignConfigManager()
++
++    private static let legacyGrandSlamUserAgents: Set<String> = [
++        "AuthKit/1 (Macintosh; OS X 26.6) (com.apple.dt.Xcode/26.0)",
++        "akd/1.0 CFNetwork/1404.0.5 Darwin/22.3.0"
++    ]
+     
+     private nonisolated var configFileURL: URL {
+         let libraryDirectory = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask).first!
+@@ -20,8 +25,12 @@ public actor SideSignConfigManager {
+     public func loadConfig() -> SideSignHeaders {
+         if let data = try? Data(contentsOf: configFileURL),
+            let config = try? Foundation.JSONDecoder().decode(SideSignHeaders.self, from: data) {
+-            DeveloperPortal.shared.customHeaders = config
+-            return config
++            let migrated = Self.migratedConfig(config)
++            if migrated != config {
++                saveConfig(migrated)
++            }
++            DeveloperPortal.shared.customHeaders = migrated
++            return migrated
+         }
+         let defaultConfig = SideSignHeaders()
+         DeveloperPortal.shared.customHeaders = defaultConfig
+@@ -31,11 +40,32 @@ public actor SideSignConfigManager {
+     public nonisolated func applyConfigToDeveloperPortal() {
+         if let data = try? Data(contentsOf: configFileURL),
+            let config = try? Foundation.JSONDecoder().decode(SideSignHeaders.self, from: data) {
+-            DeveloperPortal.shared.customHeaders = config
++            let migrated = Self.migratedConfig(config)
++            if migrated != config {
++                persistConfig(migrated)
++            }
++            DeveloperPortal.shared.customHeaders = migrated
+         } else {
+             DeveloperPortal.shared.customHeaders = SideSignHeaders()
+         }
+     }
++
++    private static func migratedConfig(_ config: SideSignHeaders) -> SideSignHeaders {
++        var updated = config
++        if updated.grandSlam.userAgent.isEmpty
++            || legacyGrandSlamUserAgents.contains(updated.grandSlam.userAgent) {
++            updated.grandSlam.userAgent = Constants.GrandSlam.userAgent
++        }
++        return updated
++    }
++
++    private nonisolated func persistConfig(_ config: SideSignHeaders) {
++        let encoder = Foundation.JSONEncoder()
++        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
++        if let data = try? encoder.encode(config) {
++            try? data.write(to: configFileURL, options: .atomic)
++        }
++    }
+     
+     public func saveConfig(_ config: SideSignHeaders) {
+         let encoder = Foundation.JSONEncoder()
+diff --git a/SideStore/Handlers/SignInFlowHandler.swift b/SideStore/Handlers/SignInFlowHandler.swift
+index c8d2ef0..f750842 100644
+--- a/SideStore/Handlers/SignInFlowHandler.swift
++++ b/SideStore/Handlers/SignInFlowHandler.swift
+@@ -346,7 +346,9 @@ class SignInFlowHandler: AnyObject, SignInHandler, AnisetteServerHandler {
+     {
+         let alert = UIAlertController(
+             title: NSLocalizedString("Verification Method", comment: ""),
+-            message: NSLocalizedString("How would you like to receive your verification code?", comment: ""),
++            message: phoneNumbers.isEmpty
++                ? NSLocalizedString("Apple did not return any trusted phone numbers. Use Apple Devices to receive your verification code.", comment: "")
++                : NSLocalizedString("How would you like to receive your verification code?", comment: ""),
+             preferredStyle: .alert
+         )
+ 
+@@ -368,6 +370,10 @@ class SignInFlowHandler: AnyObject, SignInHandler, AnisetteServerHandler {
+                 continuation.resume(returning: .cancel)
+                 return
+             }
++            guard !phoneNumbers.isEmpty else {
++                continuation.resume(returning: .cancel)
++                return
++            }
+             if phoneNumbers.count > 1 {
+                 self.showPhoneNumberSelectionDialog(phoneNumbers: phoneNumbers, activeID: activeID, mode: .sms, continuation: continuation)
+             } else {
+@@ -375,6 +381,7 @@ class SignInFlowHandler: AnyObject, SignInHandler, AnisetteServerHandler {
+                 continuation.resume(returning: .requestSMS(phoneID: targetID))
+             }
+         }
++        smsAction.isEnabled = !phoneNumbers.isEmpty
+         alert.addAction(smsAction)
+ 
+         let isVoiceDefault = (preferredMode == .voice)
+@@ -386,6 +393,10 @@ class SignInFlowHandler: AnyObject, SignInHandler, AnisetteServerHandler {
+                 continuation.resume(returning: .cancel)
+                 return
+             }
++            guard !phoneNumbers.isEmpty else {
++                continuation.resume(returning: .cancel)
++                return
++            }
+             if phoneNumbers.count > 1 {
+                 self.showPhoneNumberSelectionDialog(phoneNumbers: phoneNumbers, activeID: activeID, mode: .voice, continuation: continuation)
+             } else {
+@@ -393,6 +404,7 @@ class SignInFlowHandler: AnyObject, SignInHandler, AnisetteServerHandler {
+                 continuation.resume(returning: .requestVoice(phoneID: targetID))
+             }
+         }
++        voiceAction.isEnabled = !phoneNumbers.isEmpty
+         alert.addAction(voiceAction)
+ 
+         alert.addAction(UIAlertAction(title: systemLocalizedString("Cancel"), style: .cancel) { _ in
+@@ -403,9 +415,9 @@ class SignInFlowHandler: AnyObject, SignInHandler, AnisetteServerHandler {
+         case .trustedDevice:
+             alert.preferredAction = trustedDeviceAction
+         case .sms:
+-            alert.preferredAction = smsAction
++            alert.preferredAction = phoneNumbers.isEmpty ? trustedDeviceAction : smsAction
+         case .voice:
+-            alert.preferredAction = voiceAction
++            alert.preferredAction = phoneNumbers.isEmpty ? trustedDeviceAction : voiceAction
+         }
+ 
+         self.present(alert)
 diff --git a/SideStore/Views/Settings/Advanced/UserCustomizations/UserCustomizationsView.swift b/SideStore/Views/Settings/Advanced/UserCustomizations/UserCustomizationsView.swift
 index 6d6a723..4848c2b 100644
 --- a/SideStore/Views/Settings/Advanced/UserCustomizations/UserCustomizationsView.swift

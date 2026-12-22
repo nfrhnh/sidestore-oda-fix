@@ -15,7 +15,7 @@ public enum Constants {
         public static let service        = "iCloud"
         public static let headerVersion  = "1.0.1"
         public static let authApp        = "com.apple.gs.xcode.auth"
-        public static let userAgent      = AnisetteConstants.defaultUserAgent
+        public static let userAgent      = "akd/1.0 CFNetwork/3896.200.61 Darwin/27.2.0"
     }
 
     // https://idmsa.apple.com/appleauth/auth/devices
@@ -35,7 +35,8 @@ public enum Constants {
     public enum ClientInfo {
         public static let akdBundle   = "com.apple.AuthKit/1 (com.apple.akd/1.0)"
         public static let xcodeBundle = "com.apple.AOSKit/282 (com.apple.dt.Xcode/3594.4.19)"
-        public static let defaultPlatform = "<MacBookPro13,2> <Mac OS X;13.1;22C65>"
+        public static let defaultPlatform = "<MacBookPro17,1> <Mac OS X;27.2.1;26B131>"
+        public static let grandSlamClientInfo = "<MacBookPro17,1> <Mac OS X;27.2.1;26B131> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
 
         public static func platformPrefix(from clientInfo: String) -> String {
             let groups = angleGroups(in: clientInfo)
@@ -77,12 +78,15 @@ public enum Constants {
         public static let certificatesDeveloperPortal    = URL(string: "certificates", relativeTo: developerPortalV1Base)!
         public static let grandSlamAuth             = URL(string: "https://gsa.apple.com/grandslam/GsService2")!
         public static let grandSlamValidate         = URL(string: "https://gsa.apple.com/grandslam/GsService2/validate")!
+        public static let authOptions               = URL(string: "https://gsa.apple.com/auth")!
         public static let trustedDevice             = URL(string: "https://gsa.apple.com/auth/verify/trusteddevice")!
         public static let phoneBase                 = "https://gsa.apple.com/auth/verify/phone"
+        public static let phoneVerify               = URL(string: "\(phoneBase)")!
         public static func phonePutURL(mode: String = "sms") -> URL {
             URL(string: "\(phoneBase)/put?mode=\(mode)") ?? smsPut
         }
         public static let phoneSecurityCode         = URL(string: "\(phoneBase)/securitycode?referrer=/auth/verify/phone/put")!
+        public static let phoneSecurityCodeJSON     = URL(string: "\(phoneBase)/securitycode")!
         public static let smsPut                    = URL(string: "https://gsa.apple.com/auth/verify/phone/put?mode=sms")!
         public static let appleAuthDevices          = URL(string: "https://idmsa.apple.com/appleauth/auth/devices")!
 
@@ -222,6 +226,9 @@ public enum HTTPStatusCodes {
     public static let unauthorized        = 401
     public static let forbidden           = 403
     public static let notFound            = 404
+    public static let methodNotAllowed    = 405
+    public static let preconditionFailed  = 412
+    public static let unsupportedMediaType = 415
     public static let tooManyRequests     = 429
     public static let resyncRequired      = 434
     public static let internalServerError = 500

@@ -11,6 +11,7 @@
 5. GSA 登录请求仍使用旧的 `GrandSlam.userAgent`，与 provisioning 的 `akd` User-Agent 不一致。
 6. 默认 client info 仍包含 Apple 已拒绝的 `<macOS;...>` 拼写，应使用 `<Mac OS X;...>`。
 7. “Reset adi.pb” 只清 Keychain 中的旧 `adi.pb`，没有清 macOS CoreADI 的 `identity.json` 和 `store/`。
+8. SideSign 的 2FA 手机号 ID 在拿不到真实值时回退为 `"1"`，并且仍使用旧 XML 接口和旧 macOS 身份；Apple 会返回 “No Trusted Phone Numbers”。
 
 ## 修复内容
 
@@ -27,8 +28,14 @@
   - HTTP 429 立即失败，不重试。
   - HTTP 434 / `-22421` 的 resync 最多一次，`answerResync` 不会递归重试。
   - 增加 `resetProvisioningState()`，只清 `identity.json` 和 `store/`，保留已下载的 CoreADI 库。
-  - GSA 登录请求改用 `anisetteData.userAgent`，与 provisioning 保持一致。
+  - GSA 登录请求改用当前 GrandSlam User-Agent 和 macOS 身份，避免旧身份导致的 503 和 2FA 循环。
+  - 2FA 先请求 `GET https://gsa.apple.com/auth` 获取真实 `trustedPhoneNumbers`，不再回退 `phoneNumber.id=1`。
+  - 手机 2FA 改用 `PUT https://gsa.apple.com/auth/verify/phone` JSON 接口；遇到 412 时解析 Apple 返回的真实手机号 ID 并重试一次。
+  - 手机验证码改用 `POST https://gsa.apple.com/auth/verify/phone/securitycode` JSON 接口，并保留旧接口作为兼容回退。
+  - GrandSlam 请求统一使用当前 macOS 身份 `<MacBookPro17,1> <Mac OS X;27.2.1;26B131> <com.apple.AuthKit/1 (com.apple.akd/1.0)>` 和 `akd/1.0 CFNetwork/3896.200.61 Darwin/27.2.0`。
+  - 默认 `X-Xcode-Version` 更新为 `27.0 (27A5218g)`，并迁移旧的 GrandSlam User-Agent 配置。
   - 新增 `MacODAProviderTests`，覆盖 401、429、`-45063`、routing 失败、resync、header 一致性和重置。
+  - 新增 2FA 手机号解析、412 重试、禁止 `"1"` 回退和当前身份测试。
 
 - `source/SideStore`
   - `OnDeviceAnisetteManager` 改用 `MacODAProvider`。
@@ -37,6 +44,7 @@
 
 - `source/LiveContainer-SideStore`
   - 已同步上述 SideSign、SideStore 和 AnisetteKit 修复。
+  - 无受信任手机号时，UI 和 CLI 只提供 Apple Devices 验证，不再发送伪造的手机号 ID。
   - `Dependencies/SideSign/Package.swift` 改为本地 `../AnisetteKit`。
   - 已移除 Xcode workspace `Package.resolved` 中的远端 AnisetteKit pin。
   - `Dependencies/AnisetteKit` 是 `source/AnisetteKit` 的完整副本，包含 `Vendor/UnicornTCI.xcframework`。
@@ -49,8 +57,8 @@
 已在 Linux 上完成：
 
 - `AnisetteKit` 完整编译通过。
-- `SideSign` 完整编译通过，14 个测试全部通过。
-- `LiveContainer-SideStore/Dependencies/SideSign` 完整编译通过，14 个测试全部通过。
+- `SideSign` 完整编译通过，20 个测试全部通过（Docker `swift:6.0-noble`，Swift 6.0.3）。
+- `LiveContainer-SideStore/Dependencies/SideSign` 完整编译通过，20 个测试全部通过。
 - 使用真实 Apple provisioning 流程动态验证了 `ProvisioningEnd` → `SetIDMSRouting` → `headers`，以及 pending session 的 destroy 后重新 begin。
 - 修改过的 SideStore Swift 文件通过 `swiftc -parse`，构建脚本通过 `sh -n`。
 

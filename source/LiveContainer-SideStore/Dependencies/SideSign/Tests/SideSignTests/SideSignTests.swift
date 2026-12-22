@@ -99,4 +99,96 @@ struct SideSignTests {
         let decompressed = try reader.readCurrentFile()
         #expect(decompressed == testContent)
     }
+
+    @Test
+    func trustedPhoneNumbersParseStringAndNumericIDs() {
+        let portal = DeveloperPortal.shared
+        let payload: [String: any Sendable] = [
+            "trustedPhoneNumbers": [
+                ["id": "2", "numberWithDialCode": "+86 •••• 1234"] as [String: any Sendable],
+                ["id": 3, "lastTwoDigits": "56"] as [String: any Sendable]
+            ]
+        ]
+
+        let numbers = portal.parseTrustedPhoneNumbers(from: payload)
+        #expect(numbers.map(\.id) == ["2", "3"])
+        #expect(numbers[0].number == "+86 •••• 1234")
+        #expect(numbers[1].number == "••56")
+    }
+
+    @Test
+    func trustedPhoneNumbersParseNestedAndSingleShapes() {
+        let portal = DeveloperPortal.shared
+        let nested: [String: any Sendable] = [
+            "Status": [
+                "trustedPhoneNumbers": [
+                    ["id": 7, "numberWithDialCode": "+1 •••-•••-7890"] as [String: any Sendable]
+                ]
+            ] as [String: any Sendable]
+        ]
+        let single: [String: any Sendable] = [
+            "phoneNumber": [
+                "id": 9,
+                "obfuscatedNumber": "+44 •••• 9999"
+            ] as [String: any Sendable]
+        ]
+
+        #expect(portal.parseTrustedPhoneNumbers(from: nested).map(\.id) == ["7"])
+        #expect(portal.parseTrustedPhoneNumbers(from: single).map(\.id) == ["9"])
+        #expect(portal.parseTrustedPhoneNumbers(from: single).first?.number == "+44 •••• 9999")
+    }
+
+    @Test
+    func phoneIDResolutionNeverFallsBackToOne() {
+        let portal = DeveloperPortal.shared
+        let known = [TrustedPhoneNumber(id: "7", number: "Phone 7")]
+
+        #expect(portal.resolvedPhoneID(requested: "", known: []) == nil)
+        #expect(portal.resolvedPhoneID(requested: "   ", known: []) == nil)
+        #expect(portal.resolvedPhoneID(requested: nil, known: []) == nil)
+        #expect(portal.resolvedPhoneID(requested: nil, known: known) == "7")
+        #expect(portal.resolvedPhoneID(requested: " 2 ", known: known) == "2")
+    }
+
+    @Test
+    func phoneChallengePrefersRequestedPushMode() {
+        let portal = DeveloperPortal.shared
+        let challenge: [String: any Sendable] = [
+            "trustedPhoneNumbers": [
+                ["id": 3, "pushMode": "voice"] as [String: any Sendable],
+                ["id": 2, "pushMode": "sms"] as [String: any Sendable]
+            ]
+        ]
+
+        #expect(portal.preferredPhoneID(from: challenge, mode: "sms") == "2")
+        #expect(portal.preferredPhoneID(from: challenge, mode: "voice") == "3")
+    }
+
+    @Test
+    func serviceErrorParsingHandlesJSONAndPlistShapes() {
+        let portal = DeveloperPortal.shared
+        let json: [String: any Sendable] = [
+            "serviceErrors": [
+                ["code": "-28248", "message": "unavailable"] as [String: any Sendable]
+            ]
+        ]
+        let plist: [String: any Sendable] = [
+            "Status": ["ec": -21669, "em": "bad code"] as [String: any Sendable]
+        ]
+
+        #expect(portal.parseServiceError(from: json)?.code == -28248)
+        #expect(portal.parseServiceError(from: json)?.message == "unavailable")
+        #expect(portal.parseServiceError(from: plist)?.code == -21669)
+        #expect(portal.parseServiceError(from: plist)?.message == "bad code")
+    }
+
+    @Test
+    func grandSlamUsesCurrentMacIdentityAndJSONEndpoints() {
+        #expect(Constants.ClientInfo.grandSlamClientInfo.contains("<Mac OS X;27.2.1;26B131>"))
+        #expect(Constants.ClientInfo.grandSlamClientInfo.contains("com.apple.akd/1.0"))
+        #expect(Constants.GrandSlam.userAgent.contains("CFNetwork/3896.200.61"))
+        #expect(Constants.URLs.authOptions.absoluteString == "https://gsa.apple.com/auth")
+        #expect(Constants.URLs.phoneVerify.absoluteString == "https://gsa.apple.com/auth/verify/phone")
+        #expect(Constants.URLs.phoneSecurityCodeJSON.absoluteString == "https://gsa.apple.com/auth/verify/phone/securitycode")
+    }
 }

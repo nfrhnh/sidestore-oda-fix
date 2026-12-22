@@ -1,3 +1,48 @@
+diff --git a/CLI/CommandHandler.swift b/CLI/CommandHandler.swift
+index e199e8b..5c18431 100644
+--- a/CLI/CommandHandler.swift
++++ b/CLI/CommandHandler.swift
+@@ -1703,15 +1703,18 @@ public enum CommandHandler {
+                     case .trustedDevice:
+                         options.append(("Apple Devices\(tag)", .requestTrustedDevice))
+                     case .sms:
+-                        let targetID = phoneNumbers.first?.id ?? "1"
+-                        let phoneStr = (phoneNumbers.first?.number.isEmpty == false) ? " (\(phoneNumbers.first!.number))" : ""
+-                        options.append(("Text Message (SMS)\(phoneStr)\(tag)", .requestSMS(phoneID: targetID)))
++                        guard let phone = phoneNumbers.first else { continue }
++                        let phoneStr = phone.number.isEmpty ? "" : " (\(phone.number))"
++                        options.append(("Text Message (SMS)\(phoneStr)\(tag)", .requestSMS(phoneID: phone.id)))
+                     case .voice:
+-                        let targetID = phoneNumbers.first?.id ?? "1"
+-                        let phoneStr = (phoneNumbers.first?.number.isEmpty == false) ? " (\(phoneNumbers.first!.number))" : ""
+-                        options.append(("Phone Call\(phoneStr)\(tag)", .requestVoice(phoneID: targetID)))
++                        guard let phone = phoneNumbers.first else { continue }
++                        let phoneStr = phone.number.isEmpty ? "" : " (\(phone.number))"
++                        options.append(("Phone Call\(phoneStr)\(tag)", .requestVoice(phoneID: phone.id)))
+                 }
+             }
++            if phoneNumbers.isEmpty {
++                print("  Apple did not return any trusted phone numbers; only Apple Devices is available.")
++            }
+             for (idx, opt) in options.enumerated() {
+                 print("  [\(idx + 1)] \(opt.title)")
+             }
+@@ -1735,13 +1738,13 @@ public enum CommandHandler {
+                     return .cancel
+                 }
+             }
+-            guard let code = readInteractiveLine(prompt: "Enter 6-digit verification code from your Apple device (or 'p' for phone call/SMS, 'c' to cancel): "), !code.isEmpty else {
++            guard let code = readInteractiveLine(prompt: "Enter 6-digit verification code from your Apple device (or 'p' to request an SMS code, 'c' to cancel): "), !code.isEmpty else {
+                 return .cancel
+             }
+             if code.lowercased() == "c" {
+                 return .cancel
+             } else if code.lowercased() == "p" {
+-                return .requestSMS(phoneID: "1")
++                return .requestSMS(phoneID: "")
+             } else {
+                 return .verificationCode(code)
+             }
 diff --git a/Sources/Anisette/AnisetteDataManager.swift b/Sources/Anisette/AnisetteDataManager.swift
 index 8c64485..586c7ae 100644
 --- a/Sources/Anisette/AnisetteDataManager.swift
@@ -41,656 +86,6 @@ index 8c64485..586c7ae 100644
              }
          }
  
-diff --git a/Sources/Constants.swift b/Sources/Constants.swift
-index 53d3070..25d7516 100644
---- a/Sources/Constants.swift
-+++ b/Sources/Constants.swift
-@@ -15,7 +15,7 @@ public enum Constants {
-         public static let service        = "iCloud"
-         public static let headerVersion  = "1.0.1"
-         public static let authApp        = "com.apple.gs.xcode.auth"
--        public static let userAgent      = "AuthKit/1 (Macintosh; OS X 26.6) (com.apple.dt.Xcode/26.0)"
-+        public static let userAgent      = AnisetteConstants.defaultUserAgent
-     }
- 
-     // https://idmsa.apple.com/appleauth/auth/devices
-@@ -32,6 +32,36 @@ public enum Constants {
-         public static let userAgent               = "Xcode"
-     }
- 
-+    public enum ClientInfo {
-+        public static let akdBundle   = "com.apple.AuthKit/1 (com.apple.akd/1.0)"
-+        public static let xcodeBundle = "com.apple.AOSKit/282 (com.apple.dt.Xcode/3594.4.19)"
-+        public static let defaultPlatform = "<MacBookPro13,2> <Mac OS X;13.1;22C65>"
-+
-+        public static func platformPrefix(from clientInfo: String) -> String {
-+            let groups = angleGroups(in: clientInfo)
-+            guard groups.count >= 2 else { return defaultPlatform }
-+            return "<\(groups[0])> <\(groups[1])>"
-+        }
-+
-+        public static func xcodeClientInfo(from clientInfo: String) -> String {
-+            "\(platformPrefix(from: clientInfo)) <\(xcodeBundle)>"
-+        }
-+
-+        private static func angleGroups(in value: String) -> [String] {
-+            var groups: [String] = []
-+            var remainder = value[...]
-+            while let start = remainder.firstIndex(of: "<") {
-+                let afterStart = remainder.index(after: start)
-+                guard let end = remainder[afterStart...].firstIndex(of: ">") else {
-+                    break
-+                }
-+                groups.append(String(remainder[afterStart..<end]))
-+                remainder = remainder[remainder.index(after: end)...]
-+            }
-+            return groups
-+        }
-+    }
-+
-     public static let defaultAccountRepairMessage = "Your Apple ID requires account verification or terms agreement.\n" + 
-                                                     "Please sign in to developer.apple.com or appleid.apple.com."
- 
-@@ -193,6 +223,7 @@ public enum HTTPStatusCodes {
-     public static let forbidden           = 403
-     public static let notFound            = 404
-     public static let tooManyRequests     = 429
-+    public static let resyncRequired      = 434
-     public static let internalServerError = 500
-     public static let badGateway          = 502
-     public static let serviceUnavailable  = 503
-diff --git a/Sources/DeveloperPortal/Authentication.swift b/Sources/DeveloperPortal/Authentication.swift
-index 0b8e0f2..afec719 100644
---- a/Sources/DeveloperPortal/Authentication.swift
-+++ b/Sources/DeveloperPortal/Authentication.swift
-@@ -27,23 +27,7 @@ public extension DeveloperPortal {
-         debugLog("[SideSign] Starting authenticate...")
-         verboseLog("[SideSign] Authenticating Apple ID: \(sanitizedAppleID)")
- 
--        let clientDictionary: [String: any Sendable] = [
--            "bootstrap": true,
--            "icscrec": true,
--            "pbe": false,
--            "prkgen": true,
--            "svct": customHeaders.grandSlam.service,
--            "loc": anisetteData.locale,
--            "X-Apple-Locale": anisetteData.locale,
--            "X-Apple-I-MD": anisetteData.oneTimePassword,
--            "X-Apple-I-MD-M": anisetteData.machineID,
--            "X-Mme-Device-Id": anisetteData.deviceID,
--            "X-Apple-I-MD-LU": anisetteData.localUserID,
--            "X-Apple-I-MD-RINFO": anisetteData.routingInfo,
--            "X-Apple-I-SRL-NO": anisetteData.serialNumber,
--            "X-Apple-I-Client-Time": anisetteData.clientTime,
--            "X-Apple-I-TimeZone": anisetteData.timeZone
--        ]
-+        var currentAnisetteData = anisetteData
- 
-         guard let srpClient = SRPClient(),
-               let publicKey = srpClient.startAuthentication()
-@@ -57,14 +41,19 @@ public extension DeveloperPortal {
-         // 1. Send authentication 'init' request
-         let initParameters: [String: any Sendable] = [
-             "A2k": publicKey,
--            "cpd": clientDictionary,
-+            "cpd": makeClientDictionary(anisetteData: currentAnisetteData),
-             "ps": ["s2k", "s2k_fo"],
-             "o": "init",
-             "u": sanitizedAppleID
-         ]
- 
-         debugLog("[SideSign] Sending authentication 'init' request...")
--        let initResponse = try await sendAuthenticationRequest(parameters: initParameters, anisetteData: anisetteData)
-+        let initResult = try await sendAuthenticationRequestWithResync(
-+            parameters: initParameters,
-+            anisetteData: currentAnisetteData
-+        )
-+        currentAnisetteData = initResult.anisetteData
-+        let initResponse = initResult.response
- 
-         guard let c = initResponse["c"] as? String,
-               let salt = initResponse["s"] as? Data,
-@@ -121,13 +110,18 @@ public extension DeveloperPortal {
-         // 2. Send authentication 'complete' request
-         let completeParameters: [String: any Sendable] = [
-             "c": c,
--            "cpd": clientDictionary,
-+            "cpd": makeClientDictionary(anisetteData: currentAnisetteData),
-             "M1": verificationMessage,
-             "o": "complete",
-             "u": sanitizedAppleID
-         ]
- 
--        let completeResponseDictionary = try await sendAuthenticationRequest(parameters: completeParameters, anisetteData: anisetteData)
-+        let completeResult = try await sendAuthenticationRequestWithResync(
-+            parameters: completeParameters,
-+            anisetteData: currentAnisetteData
-+        )
-+        currentAnisetteData = completeResult.anisetteData
-+        let completeResponseDictionary = completeResult.response
-         debugLog("[SideSign] SRP complete step finished.")
- 
-         guard let encryptedData = completeResponseDictionary["spd"] as? Data else {
-@@ -200,7 +194,7 @@ public extension DeveloperPortal {
-         let twoFactorAuthContext = TwoFactorAuthContext(
-             dsid: dsid,
-             idmsToken: idmsToken,
--            anisetteData: anisetteData,
-+            anisetteData: currentAnisetteData,
-             xcodeVersion: xcodeVersion
-         )
- 
-@@ -223,7 +217,7 @@ public extension DeveloperPortal {
-                     try await authenticate(
-                         appleID: unsanitizedAppleID,
-                         password: password,
--                        anisetteData: anisetteData,
-+                        anisetteData: currentAnisetteData,
-                         xcodeVersion: xcodeVersion,
-                         machinePassword: machinePassword,
-                         accountRepairHandler: accountRepairHandler,
-@@ -281,17 +275,24 @@ public extension DeveloperPortal {
-             "app": [app],
-             "c": c,
-             "checksum": checksum,
--            "cpd": clientDictionary,
-+            "cpd": makeClientDictionary(anisetteData: currentAnisetteData),
-             "o": "apptokens",
-             "t": idmsToken,
-             "u": dsid
-         ]
- 
--        let fetchedToken = try await fetchAuthToken(app: app, parameters: appTokensParameters, sessionKey: sessionKey, anisetteData: anisetteData)
-+        let fetched = try await fetchAuthToken(
-+            app: app,
-+            parameters: appTokensParameters,
-+            sessionKey: sessionKey,
-+            anisetteData: currentAnisetteData
-+        )
-+        currentAnisetteData = fetched.anisetteData
-+        let fetchedToken = fetched.token
-         let session = Session(
-             dsid: dsid,
-             authToken: fetchedToken.token,
--            anisetteData: anisetteData,
-+            anisetteData: currentAnisetteData,
-             xcodeVersion: xcodeVersion,
-             machinePassword: machinePassword,
-             creationDate: fetchedToken.creationDate,
-@@ -302,7 +303,67 @@ public extension DeveloperPortal {
-         return AuthSession(account: account, session: session)
-     }
- 
-+    internal struct AuthenticationRequestResult {
-+        let response: [String: any Sendable]
-+        let anisetteData: AnisetteData
-+    }
-+
-     func sendAuthenticationRequest(parameters requestParameters: [String: any Sendable], anisetteData: AnisetteData) async throws -> [String: any Sendable] {
-+        try await sendAuthenticationRequestWithResync(
-+            parameters: requestParameters,
-+            anisetteData: anisetteData
-+        ).response
-+    }
-+
-+    internal func sendAuthenticationRequestWithResync(
-+        parameters requestParameters: [String: any Sendable],
-+        anisetteData: AnisetteData
-+    ) async throws -> AuthenticationRequestResult {
-+        var currentAnisetteData = anisetteData
-+        var currentParameters = requestParameters
-+        var didResync = false
-+
-+        while true {
-+            if currentParameters["cpd"] != nil {
-+                currentParameters["cpd"] = makeClientDictionary(anisetteData: currentAnisetteData)
-+            }
-+
-+            do {
-+                let response = try await performAuthenticationRequest(
-+                    parameters: currentParameters,
-+                    anisetteData: currentAnisetteData
-+                )
-+                return AuthenticationRequestResult(
-+                    response: response,
-+                    anisetteData: currentAnisetteData
-+                )
-+            } catch let challenge as AnisetteResyncChallenge {
-+                guard !didResync else {
-+                    throw ServerError.underlyingError(
-+                        code: -22421,
-+                        message: "Apple still requires anisette resync (hsc 434) after one retry"
-+                    )
-+                }
-+                guard let handler = resyncHandler else {
-+                    throw ServerError.underlyingError(
-+                        code: -22421,
-+                        message: "Apple requires anisette resync (hsc 434), but no resync handler is configured"
-+                    )
-+                }
-+                currentAnisetteData = try await handler(challenge.sim)
-+                didResync = true
-+            }
-+        }
-+    }
-+
-+    private struct AnisetteResyncChallenge: Error {
-+        let sim: String
-+    }
-+
-+    private func performAuthenticationRequest(
-+        parameters requestParameters: [String: any Sendable],
-+        anisetteData: AnisetteData
-+    ) async throws -> [String: any Sendable] {
-         let requestURL = Constants.URLs.grandSlamAuth
-         let h = customHeaders
- 
-@@ -321,7 +382,7 @@ public extension DeveloperPortal {
-             "Content-Type": "text/x-xml-plist",
-             "X-MMe-Client-Info": anisetteData.clientInfo,
-             "Accept": "*/*",
--            "User-Agent": h.grandSlam.userAgent,
-+            "User-Agent": anisetteData.userAgent,
-             "Connection": "close"
-         ]
-         headers.forEach { request.setValue($1, forHTTPHeaderField: $0) }
-@@ -339,27 +400,55 @@ public extension DeveloperPortal {
-         }
- 
-         let httpResponse = response as? HTTPURLResponse
--        let statusCode = httpResponse?.statusCode ?? 0
-+        let statusCode = httpResponse?.safeStatusCode ?? 0
-+
-+        if statusCode == HTTPStatusCodes.tooManyRequests {
-+            throw DeveloperPortalError.tooManyAttempts(
-+                cause: "Apple returned HTTP 429. Wait before retrying."
-+            )
-+        }
-+
-+        let responseDictionary = data.isEmpty ? nil : parsePlistOrJSON(data)
-+        let dictionary = (responseDictionary?["Response"] as? [String: any Sendable]) ?? responseDictionary
-+        let status = dictionary?["Status"] as? [String: any Sendable]
-+        let errorCode = intValue(status?["ec"]) ?? 0
-+        let hsc = intValue(status?["hsc"])
-+
-+        if statusCode == HTTPStatusCodes.resyncRequired
-+            || hsc == 434
-+            || errorCode == -22421 {
-+            if let sim = extractSIM(from: status, response: response) {
-+                throw AnisetteResyncChallenge(sim: sim)
-+            }
-+            throw ServerError.underlyingError(
-+                code: -22421,
-+                message: "Apple requires anisette resync (hsc 434) but returned no X-Apple-I-MD-DATA"
-+            )
-+        }
- 
-         guard !data.isEmpty else {
-             debugLog("[SideSign] Auth endpoint returned 0 bytes (HTTP \(statusCode))")
-             throw ServerError.badServerResponse(reason: "Auth endpoint returned empty response (0 bytes)", jsonPayload: "0 bytes")
-         }
- 
--        guard let responseDictionary = parsePlistOrJSON(data) else {
-+        guard let responseDictionary else {
-             let rawStr = String(data: data, encoding: .utf8) ?? data.hexEncodedString()
-             debugLog("[SideSign] Auth endpoint returned invalid response format: \(rawStr)")
-             throw ServerError.invalidResponseFormat(rawPayload: rawStr)
-         }
- 
--        let dictionary = (responseDictionary["Response"] as? [String: any Sendable]) ?? responseDictionary
--        guard let status = dictionary["Status"] as? [String: any Sendable] else {
-+        guard let dictionary else {
-+            let rawStr = prettyJSONString(from: responseDictionary)
-+            debugLog("[SideSign] Auth endpoint response missing 'Response': \(rawStr)")
-+            throw ServerError.missingKey(key: "Response", jsonPayload: rawStr)
-+        }
-+
-+        guard let status else {
-             let rawStr = prettyJSONString(from: responseDictionary)
-             debugLog("[SideSign] Auth endpoint response missing 'Status': \(rawStr)")
-             throw ServerError.missingKey(key: "Status", jsonPayload: rawStr)
-         }
- 
--        let errorCode = status["ec"] as? Int ?? 0
-         if errorCode != 0 {
-             let errorDesc = status["em"] as? String
-             debugLog("[SideSign] Auth endpoint returned error code \(errorCode): \(errorDesc ?? "No error message")")
-@@ -379,6 +468,26 @@ public extension DeveloperPortal {
-         return dictionary
-     }
- 
-+    private func makeClientDictionary(anisetteData: AnisetteData) -> [String: any Sendable] {
-+        [
-+            "bootstrap": true,
-+            "icscrec": true,
-+            "pbe": false,
-+            "prkgen": true,
-+            "svct": customHeaders.grandSlam.service,
-+            "loc": anisetteData.locale,
-+            "X-Apple-Locale": anisetteData.locale,
-+            "X-Apple-I-MD": anisetteData.oneTimePassword,
-+            "X-Apple-I-MD-M": anisetteData.machineID,
-+            "X-Mme-Device-Id": anisetteData.deviceID,
-+            "X-Apple-I-MD-LU": anisetteData.localUserID,
-+            "X-Apple-I-MD-RINFO": anisetteData.routingInfo,
-+            "X-Apple-I-SRL-NO": anisetteData.serialNumber,
-+            "X-Apple-I-Client-Time": anisetteData.clientTime,
-+            "X-Apple-I-TimeZone": anisetteData.timeZone
-+        ]
-+    }
-+
-     private struct FetchedAuthToken {
-         let token: String
-         let creationDate: Date
-@@ -386,8 +495,17 @@ public extension DeveloperPortal {
-         let timeToLive: TimeInterval?
-     }
- 
--    private func fetchAuthToken(app: String, parameters: [String: any Sendable], sessionKey: Data, anisetteData: AnisetteData) async throws -> FetchedAuthToken {
--        let responseDictionary = try await sendAuthenticationRequest(parameters: parameters, anisetteData: anisetteData)
-+    private func fetchAuthToken(
-+        app: String,
-+        parameters: [String: any Sendable],
-+        sessionKey: Data,
-+        anisetteData: AnisetteData
-+    ) async throws -> (token: FetchedAuthToken, anisetteData: AnisetteData) {
-+        let result = try await sendAuthenticationRequestWithResync(
-+            parameters: parameters,
-+            anisetteData: anisetteData
-+        )
-+        let responseDictionary = result.response
- 
-         guard let encryptedToken = responseDictionary["et"] as? Data else {
-             let payload = prettyJSONString(from: responseDictionary)
-@@ -459,7 +577,15 @@ public extension DeveloperPortal {
- 
-         let expiryDesc = expirationDate.map { ISO8601DateFormatter().string(from: $0) } ?? "unspecified"
-         debugLog("[SideSign] Successfully obtained auth token for app: \(app) (TTL: \(ttlDesc), Expiry: \(expiryDesc))")
--        return FetchedAuthToken(token: authToken, creationDate: now, expirationDate: expirationDate, timeToLive: timeToLive)
-+        return (
-+            FetchedAuthToken(
-+                token: authToken,
-+                creationDate: now,
-+                expirationDate: expirationDate,
-+                timeToLive: timeToLive
-+            ),
-+            result.anisetteData
-+        )
-     }
- 
-     private func parseTrustedPhoneNumbers(from dict: [String: any Sendable]?) -> [TrustedPhoneNumber] {
-@@ -911,7 +1037,7 @@ public extension DeveloperPortal {
-             "X-Apple-I-MD": a.oneTimePassword,
-             "X-Apple-I-MD-M": a.machineID,
-             "X-Mme-Device-Id": a.deviceID,
--            "X-MMe-Client-Info": a.clientInfo,
-+            "X-MMe-Client-Info": Constants.ClientInfo.xcodeClientInfo(from: a.clientInfo),
-             "X-Apple-I-MD-LU": a.localUserID,
-             "X-Apple-I-MD-RINFO": a.routingInfo,
-             "X-Apple-I-SRL-NO": a.serialNumber,
-@@ -924,7 +1050,7 @@ public extension DeveloperPortal {
-         return request
-     }
- 
--    private func parsePlistOrJSON(_ data: Data) -> [String: any Sendable]? {
-+    internal func parsePlistOrJSON(_ data: Data) -> [String: any Sendable]? {
-            (try? PropertyListSerialization.propertyList(from: data, format: nil)) as? [String: any Sendable]
-         ?? (try? JSONSerialization.jsonObject(with: data, options: [])) as? [String: any Sendable]
-     }
-diff --git a/Sources/DeveloperPortal/DeveloperPortalAPI.swift b/Sources/DeveloperPortal/DeveloperPortalAPI.swift
-index dfea7cc..87f2b8f 100644
---- a/Sources/DeveloperPortal/DeveloperPortalAPI.swift
-+++ b/Sources/DeveloperPortal/DeveloperPortalAPI.swift
-@@ -242,6 +242,8 @@ public final class DeveloperPortal: DeveloperPortalAPI, Sendable {
- 
-     public static let shared = DeveloperPortal()
- 
-+    public typealias ResyncHandler = @Sendable (String) async throws -> AnisetteData
-+
-     public var customHeaders: SideSignHeaders {
-         get { headersLock.withLock { cachedCustomHeaders } }
-         set { headersLock.withLock { cachedCustomHeaders = newValue } }
-@@ -249,6 +251,13 @@ public final class DeveloperPortal: DeveloperPortalAPI, Sendable {
-     private let headersLock = NSLock()
-     private nonisolated(unsafe) var cachedCustomHeaders: SideSignHeaders
- 
-+    public var resyncHandler: ResyncHandler? {
-+        get { resyncHandlerLock.withLock { cachedResyncHandler } }
-+        set { resyncHandlerLock.withLock { cachedResyncHandler = newValue } }
-+    }
-+    private let resyncHandlerLock = NSLock()
-+    private nonisolated(unsafe) var cachedResyncHandler: ResyncHandler?
-+
-     public let baseURL               = Constants.URLs.developerServicesBase
-     public let servicesBaseURL       = Constants.URLs.developerServicesV1Base
-     public let portalServicesBaseURL = Constants.URLs.developerPortalV1Base
-@@ -308,49 +317,58 @@ public final class DeveloperPortal: DeveloperPortalAPI, Sendable {
-         )
- 
-         let url = URL(string: "\(requestURL.absoluteString)?clientId=\(h.developerServices.clientID)")!
--        var request = URLRequest(url: url)
--        request.httpMethod = "POST"
--        request.httpBody = bodyData
--
--        let a = apiSession.anisetteData
--        let headers: [String: String] = [
--            "Content-Type": "text/x-xml-plist",
--            "User-Agent": h.developerServices.userAgent,
--            "Accept": "text/x-xml-plist",
--            "Accept-Language": "en-us",
--            "X-Apple-App-Info": h.grandSlam.authApp,
--            "X-Xcode-Version": apiSession.xcodeVersion,
--            "X-Apple-I-Identity-Id": apiSession.dsid,
--            "X-Apple-GS-Token": apiSession.authToken,
--            "X-Apple-I-MD-M": a.machineID,
--            "X-Apple-I-MD": a.oneTimePassword,
--            "X-Apple-I-MD-LU": a.localUserID,
--            "X-Apple-I-MD-RINFO": a.routingInfo,
--            "X-Mme-Device-Id": a.deviceID,
--            "X-MMe-Client-Info": a.clientInfo,
--            "X-Apple-I-Client-Time": a.clientTime,
--            "X-Apple-Locale": a.locale,
--            "X-Apple-I-Locale": a.locale,
--            "X-Apple-I-TimeZone": a.timeZone
--        ]
--
--        headers.forEach { request.setValue($1, forHTTPHeaderField: $0) }
--
--        verboseLog("[SideSign] sendRequest: \(url.absoluteString)")
--        if let allHeaders = request.allHTTPHeaderFields {
--            verboseLog("[SideSign] sendRequest HTTP headers: \(prettyJSONString(from: sanitizeHeadersForLogging(allHeaders)))")
--        }
--
--        let (data, response): (Data, URLResponse)
-+        let data: Data
-+        let response: URLResponse
-         do {
--            (data, response) = try await session.data(for: request)
-+            let result = try await sendWithResync(session: apiSession) { currentSession in
-+                var request = URLRequest(url: url)
-+                request.httpMethod = "POST"
-+                request.httpBody = bodyData
-+
-+                let a = currentSession.anisetteData
-+                let headers: [String: String] = [
-+                    "Content-Type": "text/x-xml-plist",
-+                    "User-Agent": h.developerServices.userAgent,
-+                    "Accept": "text/x-xml-plist",
-+                    "Accept-Language": "en-us",
-+                    "X-Apple-App-Info": h.grandSlam.authApp,
-+                    "X-Xcode-Version": currentSession.xcodeVersion,
-+                    "X-Apple-I-Identity-Id": currentSession.dsid,
-+                    "X-Apple-GS-Token": currentSession.authToken,
-+                    "X-Apple-I-MD-M": a.machineID,
-+                    "X-Apple-I-MD": a.oneTimePassword,
-+                    "X-Apple-I-MD-LU": a.localUserID,
-+                    "X-Apple-I-MD-RINFO": a.routingInfo,
-+                    "X-Mme-Device-Id": a.deviceID,
-+                    "X-MMe-Client-Info": Constants.ClientInfo.xcodeClientInfo(from: a.clientInfo),
-+                    "X-Apple-I-Client-Time": a.clientTime,
-+                    "X-Apple-Locale": a.locale,
-+                    "X-Apple-I-Locale": a.locale,
-+                    "X-Apple-I-TimeZone": a.timeZone
-+                ]
-+                headers.forEach { request.setValue($1, forHTTPHeaderField: $0) }
-+
-+                verboseLog("[SideSign] sendRequest: \(url.absoluteString)")
-+                if let allHeaders = request.allHTTPHeaderFields {
-+                    verboseLog("[SideSign] sendRequest HTTP headers: \(prettyJSONString(from: sanitizeHeadersForLogging(allHeaders)))")
-+                }
-+                return request
-+            }
-+            data = result.data
-+            response = result.response
-         } catch {
-             debugLog("[SideSign] sendRequest network error: \(error)")
-             throw error
-         }
- 
-         let httpResponse = response as? HTTPURLResponse
--        let statusCode = httpResponse?.statusCode ?? 0
-+        let statusCode = httpResponse?.safeStatusCode ?? 0
-+
-+        if statusCode == HTTPStatusCodes.tooManyRequests {
-+            throw DeveloperPortalError.tooManyAttempts(
-+                cause: "Apple returned HTTP 429. Wait before retrying."
-+            )
-+        }
- 
-         guard !data.isEmpty else {
-             if statusCode == HTTPStatusCodes.noContent || T.self == EmptyResponse.self {
-@@ -403,8 +421,6 @@ public final class DeveloperPortal: DeveloperPortalAPI, Sendable {
-                                            includeAnisette: Bool = true,
-                                            resultCodeHandler: ((Int, String) -> Error?)? = nil) async throws -> T
-     {
--        var request = originalRequest
--
-         var items = [URLQueryItem(name: "teamId", value: team.identifier)]
-         additionalParameters?.forEach { items.append(.init(name: $0, value: $1)) }
- 
-@@ -413,59 +429,70 @@ public final class DeveloperPortal: DeveloperPortalAPI, Sendable {
-         let query = comps.query ?? ""
- 
-         let bodyData = try JSONSerialization.data(withJSONObject: ["urlEncodedQueryParams": query])
--        let methodOverride = request.httpMethod ?? "GET"
--
--        request.httpMethod = "POST"
--        request.httpBody = bodyData
--        request.setValue(methodOverride, forHTTPHeaderField: "X-HTTP-Method-Override")
-+        let methodOverride = originalRequest.httpMethod ?? "GET"
- 
-         let h = customHeaders
--        var headers: [String: String] = [
--            "Content-Type": "application/vnd.api+json",
--            "User-Agent": h.developerServices.userAgent,
--            "Accept": "application/vnd.api+json",
--            "Accept-Language": "en-us",
--            "X-Apple-App-Info": h.grandSlam.authApp,
--            "X-Xcode-Version": apiSession.xcodeVersion,
--            "X-Apple-I-Identity-Id": apiSession.dsid,
--            "X-Apple-GS-Token": apiSession.authToken
--        ]
--
--        if includeAnisette {
--            let a = apiSession.anisetteData
--            headers["X-Apple-I-MD-M"] = a.machineID
--            headers["X-Apple-I-MD"] = a.oneTimePassword
--            headers["X-Apple-I-MD-LU"] = a.localUserID
--            headers["X-Apple-I-MD-RINFO"] = a.routingInfo
--            headers["X-Mme-Device-Id"] = a.deviceID
--            headers["X-MMe-Client-Info"] = a.clientInfo
--            headers["X-Apple-I-Client-Time"] = a.clientTime
--            headers["X-Apple-Locale"] = a.locale
--            headers["X-Apple-I-Locale"] = a.locale
--            headers["X-Apple-I-TimeZone"] = a.timeZone
--        }
-+        let data: Data
-+        let response: URLResponse
-+        do {
-+            let result = try await sendWithResync(session: apiSession) { currentSession in
-+                var request = originalRequest
-+                request.httpMethod = "POST"
-+                request.httpBody = bodyData
-+                request.setValue(methodOverride, forHTTPHeaderField: "X-HTTP-Method-Override")
-+
-+                var headers: [String: String] = [
-+                    "Content-Type": "application/vnd.api+json",
-+                    "User-Agent": h.developerServices.userAgent,
-+                    "Accept": "application/vnd.api+json",
-+                    "Accept-Language": "en-us",
-+                    "X-Apple-App-Info": h.grandSlam.authApp,
-+                    "X-Xcode-Version": currentSession.xcodeVersion,
-+                    "X-Apple-I-Identity-Id": currentSession.dsid,
-+                    "X-Apple-GS-Token": currentSession.authToken
-+                ]
-+
-+                if includeAnisette {
-+                    let a = currentSession.anisetteData
-+                    headers["X-Apple-I-MD-M"] = a.machineID
-+                    headers["X-Apple-I-MD"] = a.oneTimePassword
-+                    headers["X-Apple-I-MD-LU"] = a.localUserID
-+                    headers["X-Apple-I-MD-RINFO"] = a.routingInfo
-+                    headers["X-Mme-Device-Id"] = a.deviceID
-+                    headers["X-MMe-Client-Info"] = Constants.ClientInfo.xcodeClientInfo(from: a.clientInfo)
-+                    headers["X-Apple-I-Client-Time"] = a.clientTime
-+                    headers["X-Apple-Locale"] = a.locale
-+                    headers["X-Apple-I-Locale"] = a.locale
-+                    headers["X-Apple-I-TimeZone"] = a.timeZone
-+                }
- 
--        headers.forEach { request.setValue($1, forHTTPHeaderField: $0) }
-+                headers.forEach { request.setValue($1, forHTTPHeaderField: $0) }
- 
--        verboseLog("[SideSign] sendServicesRequest to: \(request.url?.absoluteString ?? "unknown URL")")
--        verboseLog("[SideSign] sendServicesRequest parameters: \(additionalParameters ?? [:])")
--        if let allHeaders = request.allHTTPHeaderFields {
--            verboseLog("[SideSign] sendServicesRequest HTTP headers: \(prettyJSONString(from: sanitizeHeadersForLogging(allHeaders)))")
--        }
--
--        let (data, response): (Data, URLResponse)
--        do {
--            (data, response) = try await session.data(for: request)
-+                verboseLog("[SideSign] sendServicesRequest to: \(request.url?.absoluteString ?? "unknown URL")")
-+                verboseLog("[SideSign] sendServicesRequest parameters: \(additionalParameters ?? [:])")
-+                if let allHeaders = request.allHTTPHeaderFields {
-+                    verboseLog("[SideSign] sendServicesRequest HTTP headers: \(prettyJSONString(from: sanitizeHeadersForLogging(allHeaders)))")
-+                }
-+                return request
-+            }
-+            data = result.data
-+            response = result.response
-         } catch {
-             debugLog("[SideSign] sendServicesRequest network error: \(error)")
-             throw error
-         }
- 
-         let httpResponse = response as? HTTPURLResponse
--        let statusCode = httpResponse?.statusCode ?? 0
-+        let statusCode = httpResponse?.safeStatusCode ?? 0
-         let isDelete = methodOverride == "DELETE"
-         let isNoContent = statusCode == HTTPStatusCodes.noContent
- 
-+        if statusCode == HTTPStatusCodes.tooManyRequests {
-+            throw DeveloperPortalError.tooManyAttempts(
-+                cause: "Apple returned HTTP 429. Wait before retrying."
-+            )
-+        }
-+
-         guard !data.isEmpty else {
-             if isDelete || isNoContent || T.self == EmptyResponse.self {
-                 verboseLog("[SideSign] sendServicesRequest: successful empty response for DELETE or \(HTTPStatusCodes.noContent)")
-diff --git a/Tests/SideSignTests/SideSignTests.swift b/Tests/SideSignTests/SideSignTests.swift
-index 81e54fe..1be830e 100644
---- a/Tests/SideSignTests/SideSignTests.swift
-+++ b/Tests/SideSignTests/SideSignTests.swift
-@@ -7,6 +7,7 @@
- //
- 
- import Testing
-+import Foundation
- @testable import SideSign
- import CodeSignKit
- import GSACryptoKit
 diff --git a/Sources/Anisette/MacCoreADIFetcher.swift b/Sources/Anisette/MacCoreADIFetcher.swift
 new file mode 100644
 index 0000000..781ab5e
@@ -2095,6 +1490,85 @@ index 0000000..31c6f91
 +        #endif
 +    }
 +}
+diff --git a/Sources/Constants.swift b/Sources/Constants.swift
+index 53d3070..45453b8 100644
+--- a/Sources/Constants.swift
++++ b/Sources/Constants.swift
+@@ -15,7 +15,7 @@ public enum Constants {
+         public static let service        = "iCloud"
+         public static let headerVersion  = "1.0.1"
+         public static let authApp        = "com.apple.gs.xcode.auth"
+-        public static let userAgent      = "AuthKit/1 (Macintosh; OS X 26.6) (com.apple.dt.Xcode/26.0)"
++        public static let userAgent      = "akd/1.0 CFNetwork/3896.200.61 Darwin/27.2.0"
+     }
+ 
+     // https://idmsa.apple.com/appleauth/auth/devices
+@@ -32,6 +32,37 @@ public enum Constants {
+         public static let userAgent               = "Xcode"
+     }
+ 
++    public enum ClientInfo {
++        public static let akdBundle   = "com.apple.AuthKit/1 (com.apple.akd/1.0)"
++        public static let xcodeBundle = "com.apple.AOSKit/282 (com.apple.dt.Xcode/3594.4.19)"
++        public static let defaultPlatform = "<MacBookPro17,1> <Mac OS X;27.2.1;26B131>"
++        public static let grandSlamClientInfo = "<MacBookPro17,1> <Mac OS X;27.2.1;26B131> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
++
++        public static func platformPrefix(from clientInfo: String) -> String {
++            let groups = angleGroups(in: clientInfo)
++            guard groups.count >= 2 else { return defaultPlatform }
++            return "<\(groups[0])> <\(groups[1])>"
++        }
++
++        public static func xcodeClientInfo(from clientInfo: String) -> String {
++            "\(platformPrefix(from: clientInfo)) <\(xcodeBundle)>"
++        }
++
++        private static func angleGroups(in value: String) -> [String] {
++            var groups: [String] = []
++            var remainder = value[...]
++            while let start = remainder.firstIndex(of: "<") {
++                let afterStart = remainder.index(after: start)
++                guard let end = remainder[afterStart...].firstIndex(of: ">") else {
++                    break
++                }
++                groups.append(String(remainder[afterStart..<end]))
++                remainder = remainder[remainder.index(after: end)...]
++            }
++            return groups
++        }
++    }
++
+     public static let defaultAccountRepairMessage = "Your Apple ID requires account verification or terms agreement.\n" + 
+                                                     "Please sign in to developer.apple.com or appleid.apple.com."
+ 
+@@ -47,12 +78,15 @@ public enum Constants {
+         public static let certificatesDeveloperPortal    = URL(string: "certificates", relativeTo: developerPortalV1Base)!
+         public static let grandSlamAuth             = URL(string: "https://gsa.apple.com/grandslam/GsService2")!
+         public static let grandSlamValidate         = URL(string: "https://gsa.apple.com/grandslam/GsService2/validate")!
++        public static let authOptions               = URL(string: "https://gsa.apple.com/auth")!
+         public static let trustedDevice             = URL(string: "https://gsa.apple.com/auth/verify/trusteddevice")!
+         public static let phoneBase                 = "https://gsa.apple.com/auth/verify/phone"
++        public static let phoneVerify               = URL(string: "\(phoneBase)")!
+         public static func phonePutURL(mode: String = "sms") -> URL {
+             URL(string: "\(phoneBase)/put?mode=\(mode)") ?? smsPut
+         }
+         public static let phoneSecurityCode         = URL(string: "\(phoneBase)/securitycode?referrer=/auth/verify/phone/put")!
++        public static let phoneSecurityCodeJSON     = URL(string: "\(phoneBase)/securitycode")!
+         public static let smsPut                    = URL(string: "https://gsa.apple.com/auth/verify/phone/put?mode=sms")!
+         public static let appleAuthDevices          = URL(string: "https://idmsa.apple.com/appleauth/auth/devices")!
+ 
+@@ -192,7 +226,11 @@ public enum HTTPStatusCodes {
+     public static let unauthorized        = 401
+     public static let forbidden           = 403
+     public static let notFound            = 404
++    public static let methodNotAllowed    = 405
++    public static let preconditionFailed  = 412
++    public static let unsupportedMediaType = 415
+     public static let tooManyRequests     = 429
++    public static let resyncRequired      = 434
+     public static let internalServerError = 500
+     public static let badGateway          = 502
+     public static let serviceUnavailable  = 503
 diff --git a/Sources/DeveloperPortal/AnisetteResync.swift b/Sources/DeveloperPortal/AnisetteResync.swift
 new file mode 100644
 index 0000000..a75c9d4
@@ -2212,6 +1686,1222 @@ index 0000000..a75c9d4
 +        }
 +    }
 +}
+diff --git a/Sources/DeveloperPortal/Authentication.swift b/Sources/DeveloperPortal/Authentication.swift
+index 0b8e0f2..d3d336b 100644
+--- a/Sources/DeveloperPortal/Authentication.swift
++++ b/Sources/DeveloperPortal/Authentication.swift
+@@ -27,23 +27,7 @@ public extension DeveloperPortal {
+         debugLog("[SideSign] Starting authenticate...")
+         verboseLog("[SideSign] Authenticating Apple ID: \(sanitizedAppleID)")
+ 
+-        let clientDictionary: [String: any Sendable] = [
+-            "bootstrap": true,
+-            "icscrec": true,
+-            "pbe": false,
+-            "prkgen": true,
+-            "svct": customHeaders.grandSlam.service,
+-            "loc": anisetteData.locale,
+-            "X-Apple-Locale": anisetteData.locale,
+-            "X-Apple-I-MD": anisetteData.oneTimePassword,
+-            "X-Apple-I-MD-M": anisetteData.machineID,
+-            "X-Mme-Device-Id": anisetteData.deviceID,
+-            "X-Apple-I-MD-LU": anisetteData.localUserID,
+-            "X-Apple-I-MD-RINFO": anisetteData.routingInfo,
+-            "X-Apple-I-SRL-NO": anisetteData.serialNumber,
+-            "X-Apple-I-Client-Time": anisetteData.clientTime,
+-            "X-Apple-I-TimeZone": anisetteData.timeZone
+-        ]
++        var currentAnisetteData = anisetteData
+ 
+         guard let srpClient = SRPClient(),
+               let publicKey = srpClient.startAuthentication()
+@@ -57,14 +41,19 @@ public extension DeveloperPortal {
+         // 1. Send authentication 'init' request
+         let initParameters: [String: any Sendable] = [
+             "A2k": publicKey,
+-            "cpd": clientDictionary,
++            "cpd": makeClientDictionary(anisetteData: currentAnisetteData),
+             "ps": ["s2k", "s2k_fo"],
+             "o": "init",
+             "u": sanitizedAppleID
+         ]
+ 
+         debugLog("[SideSign] Sending authentication 'init' request...")
+-        let initResponse = try await sendAuthenticationRequest(parameters: initParameters, anisetteData: anisetteData)
++        let initResult = try await sendAuthenticationRequestWithResync(
++            parameters: initParameters,
++            anisetteData: currentAnisetteData
++        )
++        currentAnisetteData = initResult.anisetteData
++        let initResponse = initResult.response
+ 
+         guard let c = initResponse["c"] as? String,
+               let salt = initResponse["s"] as? Data,
+@@ -121,13 +110,18 @@ public extension DeveloperPortal {
+         // 2. Send authentication 'complete' request
+         let completeParameters: [String: any Sendable] = [
+             "c": c,
+-            "cpd": clientDictionary,
++            "cpd": makeClientDictionary(anisetteData: currentAnisetteData),
+             "M1": verificationMessage,
+             "o": "complete",
+             "u": sanitizedAppleID
+         ]
+ 
+-        let completeResponseDictionary = try await sendAuthenticationRequest(parameters: completeParameters, anisetteData: anisetteData)
++        let completeResult = try await sendAuthenticationRequestWithResync(
++            parameters: completeParameters,
++            anisetteData: currentAnisetteData
++        )
++        currentAnisetteData = completeResult.anisetteData
++        let completeResponseDictionary = completeResult.response
+         debugLog("[SideSign] SRP complete step finished.")
+ 
+         guard let encryptedData = completeResponseDictionary["spd"] as? Data else {
+@@ -200,7 +194,7 @@ public extension DeveloperPortal {
+         let twoFactorAuthContext = TwoFactorAuthContext(
+             dsid: dsid,
+             idmsToken: idmsToken,
+-            anisetteData: anisetteData,
++            anisetteData: currentAnisetteData,
+             xcodeVersion: xcodeVersion
+         )
+ 
+@@ -223,7 +217,7 @@ public extension DeveloperPortal {
+                     try await authenticate(
+                         appleID: unsanitizedAppleID,
+                         password: password,
+-                        anisetteData: anisetteData,
++                        anisetteData: currentAnisetteData,
+                         xcodeVersion: xcodeVersion,
+                         machinePassword: machinePassword,
+                         accountRepairHandler: accountRepairHandler,
+@@ -281,17 +275,24 @@ public extension DeveloperPortal {
+             "app": [app],
+             "c": c,
+             "checksum": checksum,
+-            "cpd": clientDictionary,
++            "cpd": makeClientDictionary(anisetteData: currentAnisetteData),
+             "o": "apptokens",
+             "t": idmsToken,
+             "u": dsid
+         ]
+ 
+-        let fetchedToken = try await fetchAuthToken(app: app, parameters: appTokensParameters, sessionKey: sessionKey, anisetteData: anisetteData)
++        let fetched = try await fetchAuthToken(
++            app: app,
++            parameters: appTokensParameters,
++            sessionKey: sessionKey,
++            anisetteData: currentAnisetteData
++        )
++        currentAnisetteData = fetched.anisetteData
++        let fetchedToken = fetched.token
+         let session = Session(
+             dsid: dsid,
+             authToken: fetchedToken.token,
+-            anisetteData: anisetteData,
++            anisetteData: currentAnisetteData,
+             xcodeVersion: xcodeVersion,
+             machinePassword: machinePassword,
+             creationDate: fetchedToken.creationDate,
+@@ -302,7 +303,67 @@ public extension DeveloperPortal {
+         return AuthSession(account: account, session: session)
+     }
+ 
++    internal struct AuthenticationRequestResult {
++        let response: [String: any Sendable]
++        let anisetteData: AnisetteData
++    }
++
+     func sendAuthenticationRequest(parameters requestParameters: [String: any Sendable], anisetteData: AnisetteData) async throws -> [String: any Sendable] {
++        try await sendAuthenticationRequestWithResync(
++            parameters: requestParameters,
++            anisetteData: anisetteData
++        ).response
++    }
++
++    internal func sendAuthenticationRequestWithResync(
++        parameters requestParameters: [String: any Sendable],
++        anisetteData: AnisetteData
++    ) async throws -> AuthenticationRequestResult {
++        var currentAnisetteData = anisetteData
++        var currentParameters = requestParameters
++        var didResync = false
++
++        while true {
++            if currentParameters["cpd"] != nil {
++                currentParameters["cpd"] = makeClientDictionary(anisetteData: currentAnisetteData)
++            }
++
++            do {
++                let response = try await performAuthenticationRequest(
++                    parameters: currentParameters,
++                    anisetteData: currentAnisetteData
++                )
++                return AuthenticationRequestResult(
++                    response: response,
++                    anisetteData: currentAnisetteData
++                )
++            } catch let challenge as AnisetteResyncChallenge {
++                guard !didResync else {
++                    throw ServerError.underlyingError(
++                        code: -22421,
++                        message: "Apple still requires anisette resync (hsc 434) after one retry"
++                    )
++                }
++                guard let handler = resyncHandler else {
++                    throw ServerError.underlyingError(
++                        code: -22421,
++                        message: "Apple requires anisette resync (hsc 434), but no resync handler is configured"
++                    )
++                }
++                currentAnisetteData = try await handler(challenge.sim)
++                didResync = true
++            }
++        }
++    }
++
++    private struct AnisetteResyncChallenge: Error {
++        let sim: String
++    }
++
++    private func performAuthenticationRequest(
++        parameters requestParameters: [String: any Sendable],
++        anisetteData: AnisetteData
++    ) async throws -> [String: any Sendable] {
+         let requestURL = Constants.URLs.grandSlamAuth
+         let h = customHeaders
+ 
+@@ -319,7 +380,7 @@ public extension DeveloperPortal {
+ 
+         let headers: [String: String] = [
+             "Content-Type": "text/x-xml-plist",
+-            "X-MMe-Client-Info": anisetteData.clientInfo,
++            "X-MMe-Client-Info": Constants.ClientInfo.grandSlamClientInfo,
+             "Accept": "*/*",
+             "User-Agent": h.grandSlam.userAgent,
+             "Connection": "close"
+@@ -339,27 +400,55 @@ public extension DeveloperPortal {
+         }
+ 
+         let httpResponse = response as? HTTPURLResponse
+-        let statusCode = httpResponse?.statusCode ?? 0
++        let statusCode = httpResponse?.safeStatusCode ?? 0
++
++        if statusCode == HTTPStatusCodes.tooManyRequests {
++            throw DeveloperPortalError.tooManyAttempts(
++                cause: "Apple returned HTTP 429. Wait before retrying."
++            )
++        }
++
++        let responseDictionary = data.isEmpty ? nil : parsePlistOrJSON(data)
++        let dictionary = (responseDictionary?["Response"] as? [String: any Sendable]) ?? responseDictionary
++        let status = dictionary?["Status"] as? [String: any Sendable]
++        let errorCode = intValue(status?["ec"]) ?? 0
++        let hsc = intValue(status?["hsc"])
++
++        if statusCode == HTTPStatusCodes.resyncRequired
++            || hsc == 434
++            || errorCode == -22421 {
++            if let sim = extractSIM(from: status, response: response) {
++                throw AnisetteResyncChallenge(sim: sim)
++            }
++            throw ServerError.underlyingError(
++                code: -22421,
++                message: "Apple requires anisette resync (hsc 434) but returned no X-Apple-I-MD-DATA"
++            )
++        }
+ 
+         guard !data.isEmpty else {
+             debugLog("[SideSign] Auth endpoint returned 0 bytes (HTTP \(statusCode))")
+             throw ServerError.badServerResponse(reason: "Auth endpoint returned empty response (0 bytes)", jsonPayload: "0 bytes")
+         }
+ 
+-        guard let responseDictionary = parsePlistOrJSON(data) else {
++        guard let responseDictionary else {
+             let rawStr = String(data: data, encoding: .utf8) ?? data.hexEncodedString()
+             debugLog("[SideSign] Auth endpoint returned invalid response format: \(rawStr)")
+             throw ServerError.invalidResponseFormat(rawPayload: rawStr)
+         }
+ 
+-        let dictionary = (responseDictionary["Response"] as? [String: any Sendable]) ?? responseDictionary
+-        guard let status = dictionary["Status"] as? [String: any Sendable] else {
++        guard let dictionary else {
++            let rawStr = prettyJSONString(from: responseDictionary)
++            debugLog("[SideSign] Auth endpoint response missing 'Response': \(rawStr)")
++            throw ServerError.missingKey(key: "Response", jsonPayload: rawStr)
++        }
++
++        guard let status else {
+             let rawStr = prettyJSONString(from: responseDictionary)
+             debugLog("[SideSign] Auth endpoint response missing 'Status': \(rawStr)")
+             throw ServerError.missingKey(key: "Status", jsonPayload: rawStr)
+         }
+ 
+-        let errorCode = status["ec"] as? Int ?? 0
+         if errorCode != 0 {
+             let errorDesc = status["em"] as? String
+             debugLog("[SideSign] Auth endpoint returned error code \(errorCode): \(errorDesc ?? "No error message")")
+@@ -379,6 +468,26 @@ public extension DeveloperPortal {
+         return dictionary
+     }
+ 
++    private func makeClientDictionary(anisetteData: AnisetteData) -> [String: any Sendable] {
++        [
++            "bootstrap": true,
++            "icscrec": true,
++            "pbe": false,
++            "prkgen": true,
++            "svct": customHeaders.grandSlam.service,
++            "loc": anisetteData.locale,
++            "X-Apple-Locale": anisetteData.locale,
++            "X-Apple-I-MD": anisetteData.oneTimePassword,
++            "X-Apple-I-MD-M": anisetteData.machineID,
++            "X-Mme-Device-Id": anisetteData.deviceID,
++            "X-Apple-I-MD-LU": anisetteData.localUserID,
++            "X-Apple-I-MD-RINFO": anisetteData.routingInfo,
++            "X-Apple-I-SRL-NO": anisetteData.serialNumber,
++            "X-Apple-I-Client-Time": anisetteData.clientTime,
++            "X-Apple-I-TimeZone": anisetteData.timeZone
++        ]
++    }
++
+     private struct FetchedAuthToken {
+         let token: String
+         let creationDate: Date
+@@ -386,8 +495,17 @@ public extension DeveloperPortal {
+         let timeToLive: TimeInterval?
+     }
+ 
+-    private func fetchAuthToken(app: String, parameters: [String: any Sendable], sessionKey: Data, anisetteData: AnisetteData) async throws -> FetchedAuthToken {
+-        let responseDictionary = try await sendAuthenticationRequest(parameters: parameters, anisetteData: anisetteData)
++    private func fetchAuthToken(
++        app: String,
++        parameters: [String: any Sendable],
++        sessionKey: Data,
++        anisetteData: AnisetteData
++    ) async throws -> (token: FetchedAuthToken, anisetteData: AnisetteData) {
++        let result = try await sendAuthenticationRequestWithResync(
++            parameters: parameters,
++            anisetteData: anisetteData
++        )
++        let responseDictionary = result.response
+ 
+         guard let encryptedToken = responseDictionary["et"] as? Data else {
+             let payload = prettyJSONString(from: responseDictionary)
+@@ -459,34 +577,153 @@ public extension DeveloperPortal {
+ 
+         let expiryDesc = expirationDate.map { ISO8601DateFormatter().string(from: $0) } ?? "unspecified"
+         debugLog("[SideSign] Successfully obtained auth token for app: \(app) (TTL: \(ttlDesc), Expiry: \(expiryDesc))")
+-        return FetchedAuthToken(token: authToken, creationDate: now, expirationDate: expirationDate, timeToLive: timeToLive)
++        return (
++            FetchedAuthToken(
++                token: authToken,
++                creationDate: now,
++                expirationDate: expirationDate,
++                timeToLive: timeToLive
++            ),
++            result.anisetteData
++        )
+     }
+ 
+-    private func parseTrustedPhoneNumbers(from dict: [String: any Sendable]?) -> [TrustedPhoneNumber] {
+-        var results: [TrustedPhoneNumber] = []
+-        let list = (dict?["trustedPhoneNumbers"] as? [[String: any Sendable]])
+-                ?? (dict?["phoneNumbers"] as? [[String: any Sendable]])
+-                ?? []
+-        for item in list {
+-            if let id = (item["id"] as? CustomStringConvertible)?.description.trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty {
+-                let num = (item["numberWithDialCode"] as? String)
+-                        ?? (item["obfuscatedNumber"] as? String)
+-                        ?? (item["lastTwoDigits"] as? String).map { "••\($0)" }
+-                        ?? "Phone \(id)"
+-                results.append(TrustedPhoneNumber(id: id, number: num))
++    private func normalizedPhoneID(_ raw: Any?) -> String? {
++        let value: String?
++        if let string = raw as? String {
++            value = string
++        } else if let number = raw as? NSNumber {
++            value = number.stringValue
++        } else if let integer = raw as? Int {
++            value = String(integer)
++        } else if let integer = raw as? Int64 {
++            value = String(integer)
++        } else if let integer = raw as? UInt64 {
++            value = String(integer)
++        } else if let convertible = raw as? CustomStringConvertible {
++            value = convertible.description
++        } else {
++            value = nil
++        }
++        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
++            return nil
++        }
++        return trimmed
++    }
++
++    private func phoneNumberDisplayIfPresent(from item: [String: Any]?) -> String? {
++        guard let item else { return nil }
++        if let number = item["numberWithDialCode"] as? String, !number.isEmpty { return number }
++        if let number = item["obfuscatedNumber"] as? String, !number.isEmpty { return number }
++        if let number = item["number"] as? String, !number.isEmpty { return number }
++        if let lastTwo = item["lastTwoDigits"] as? String, !lastTwo.isEmpty { return "••\(lastTwo)" }
++        return nil
++    }
++
++    private func asDictionary(_ value: Any?) -> [String: Any]? {
++        if let dictionary = value as? [String: Any] {
++            return dictionary
++        }
++        if let dictionary = value as? [String: any Sendable] {
++            return Dictionary(uniqueKeysWithValues: dictionary.map { ($0.key, $0.value as Any) })
++        }
++        return nil
++    }
++
++    private func asArray(_ value: Any?) -> [Any]? {
++        if let array = value as? [Any] {
++            return array
++        }
++        if let array = value as? [[String: any Sendable]] {
++            return array.map { $0 as Any }
++        }
++        return nil
++    }
++
++    private func rawPhoneNumberDictionaries(from dict: [String: any Sendable]?) -> [[String: Any]] {
++        guard let dict else { return [] }
++        let root = Dictionary(uniqueKeysWithValues: dict.map { ($0.key, $0.value as Any) })
++        var results: [[String: Any]] = []
++
++        func visit(_ value: [String: Any], depth: Int) {
++            guard depth <= 4 else { return }
++            for key in ["trustedPhoneNumbers", "phoneNumbers"] {
++                if let list = self.asArray(value[key]) {
++                    for item in list {
++                        if let dictionary = self.asDictionary(item) {
++                            results.append(dictionary)
++                        }
++                    }
++                }
++            }
++            for key in ["trustedPhoneNumber", "phoneNumber"] {
++                if let dictionary = self.asDictionary(value[key]) {
++                    results.append(dictionary)
++                }
++            }
++            for key in ["Status", "Response", "phoneNumberVerification", "direct", "twoSV", "bridgeInitiateData"] {
++                if let nested = self.asDictionary(value[key]) {
++                    visit(nested, depth: depth + 1)
++                }
+             }
+         }
+-        if results.isEmpty, let single = dict?["phoneNumber"] as? [String: any Sendable],
+-           let id = (single["id"] as? CustomStringConvertible)?.description.trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty {
+-            let num = (single["numberWithDialCode"] as? String)
+-                    ?? (single["obfuscatedNumber"] as? String)
+-                    ?? (single["lastTwoDigits"] as? String).map { "••\($0)" }
+-                    ?? "Phone \(id)"
+-            results.append(TrustedPhoneNumber(id: id, number: num))
++
++        visit(root, depth: 0)
++        return results
++    }
++
++    internal func parseTrustedPhoneNumbers(from dict: [String: any Sendable]?) -> [TrustedPhoneNumber] {
++        var results: [TrustedPhoneNumber] = []
++        var seen = Set<String>()
++        for item in rawPhoneNumberDictionaries(from: dict) {
++            guard let id = normalizedPhoneID(item["id"]), !seen.contains(id) else { continue }
++            seen.insert(id)
++            let number = phoneNumberDisplayIfPresent(from: item) ?? "Phone \(id)"
++            results.append(TrustedPhoneNumber(id: id, number: number))
+         }
+         return results
+     }
+ 
++    internal func preferredPhoneID(from dict: [String: any Sendable]?, mode: String) -> String? {
++        let items = rawPhoneNumberDictionaries(from: dict)
++        let preferred = items.first { item in
++            let pushMode = (item["pushMode"] as? String)?.lowercased()
++            return pushMode == mode.lowercased() || pushMode == "sms"
++        }
++        if let id = normalizedPhoneID(preferred?["id"]) {
++            return id
++        }
++        return parseTrustedPhoneNumbers(from: dict).first?.id
++    }
++
++    internal func resolvedPhoneID(requested: String?, known: [TrustedPhoneNumber]) -> String? {
++        if let id = normalizedPhoneID(requested) {
++            return id
++        }
++        return known.first?.id
++    }
++
++    internal func parseServiceError(from dict: [String: any Sendable]?) -> (code: Int, message: String?)? {
++        guard let dict else { return nil }
++        if let errors = asArray(dict["serviceErrors"]) {
++            for item in errors {
++                guard let dictionary = asDictionary(item) else { continue }
++                if let code = intValue(dictionary["code"]), code != 0 {
++                    let message = (dictionary["message"] as? String) ?? (dictionary["title"] as? String)
++                    return (code, message)
++                }
++            }
++        }
++        if let status = asDictionary(dict["Status"]),
++           let code = intValue(status["ec"]), code != 0 {
++            return (code, status["em"] as? String)
++        }
++        if let code = intValue(dict["ec"]), code != 0 {
++            return (code, dict["em"] as? String)
++        }
++        return nil
++    }
++
+     private func parseXMLUIAlertMessage(from data: Data) -> (title: String?, message: String?) {
+         guard let str = String(data: data, encoding: .utf8) else { return (nil, nil) }
+         if str.contains("<pinView") {
+@@ -595,8 +832,15 @@ public extension DeveloperPortal {
+         if phoneNumbers.isEmpty, let statusDictionary {
+             phoneNumbers = parseTrustedPhoneNumbers(from: statusDictionary)
+         }
++        if phoneNumbers.isEmpty {
++            do {
++                phoneNumbers = try await fetchTrustedPhoneNumbers(context: context)
++            } catch {
++                debugLog("[SideSign] Could not fetch trusted phone numbers: \(error)")
++            }
++        }
+ 
+-        let preferredMode: TwoFactorDeliveryMode = isTrustedDevice ? .trustedDevice : .sms
++        let preferredMode: TwoFactorDeliveryMode = (isTrustedDevice || phoneNumbers.isEmpty) ? .trustedDevice : .sms
+ 
+         var currentRequest: TwoFactorRequest = codeAlreadySent
+             ? .trustedDevice(error: nil)
+@@ -664,6 +908,35 @@ public extension DeveloperPortal {
+         }
+     }
+ 
++    private func fetchTrustedPhoneNumbers(context: TwoFactorAuthContext) async throws -> [TrustedPhoneNumber] {
++        debugLog("[SideSign] Fetching trusted phone numbers from Apple...")
++
++        var request = makeTwoFactorAuthRequest(url: Constants.URLs.authOptions, context: context, sms: true)
++        request.httpMethod = "GET"
++
++        if let allHeaders = request.allHTTPHeaderFields {
++            verboseLog("[SideSign] fetchTrustedPhoneNumbers HTTP headers: \(prettyJSONString(from: sanitizeHeadersForLogging(allHeaders)))")
++        }
++
++        let (data, response) = try await session.data(for: request)
++        let statusCode = (response as? HTTPURLResponse)?.safeStatusCode ?? 0
++        let rawStr = prettyJSONString(from: data)
++        verboseLog("[SideSign] fetchTrustedPhoneNumbers raw response (HTTP \(statusCode)): \(rawStr)")
++
++        try throwIfXMLUIErrorAlert(in: data, statusCode: statusCode, actionName: "fetchTrustedPhoneNumbers")
++
++        guard statusCode == HTTPStatusCodes.ok || statusCode == HTTPStatusCodes.noContent else {
++            let reason = HTTPStatusCodes.localizedDescription(for: statusCode)
++            debugLog("[SideSign] fetchTrustedPhoneNumbers failed (HTTP \(statusCode)): \(reason)")
++            throw ServerError.badServerResponse(reason: reason, jsonPayload: rawStr)
++        }
++
++        let responseDict = parsePlistOrJSON(data)
++        let numbers = parseTrustedPhoneNumbers(from: responseDict)
++        debugLog("[SideSign] fetchTrustedPhoneNumbers found \(numbers.count) trusted phone number(s)")
++        return numbers
++    }
++
+     private func sendTrustedDevice2FACodeRequest(context: TwoFactorAuthContext) async throws {
+         debugLog("[SideSign] Requesting trusted device 2FA code...")
+         verboseLog("[SideSign] sendTrustedDevice2FACodeRequest for dsid: \(context.dsid)")
+@@ -695,107 +968,198 @@ public extension DeveloperPortal {
+         debugLog("[SideSign] Requesting secondary/phone 2FA code (mode: \(requestedMode), phoneID: \(requestedPhoneID ?? "auto"))...")
+         verboseLog("[SideSign] sendPhone2FACodeRequest for dsid: \(context.dsid), requestedMode: \(requestedMode), phoneID: \(requestedPhoneID ?? "nil")")
+ 
+-        let sanitizedPhoneID: String = {
+-            if let id = requestedPhoneID?.trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty {
+-                return id
++        var phoneNumbers = knownPhoneNumbers
++        var currentPhoneID = resolvedPhoneID(requested: requestedPhoneID, known: phoneNumbers)
++        if currentPhoneID == nil {
++            let fetched = try await fetchTrustedPhoneNumbers(context: context)
++            if !fetched.isEmpty {
++                phoneNumbers = fetched
++                currentPhoneID = fetched.first?.id
+             }
+-            return "1"
+-        }()
+-
+-        let serverInfo: [String: any Sendable] = [
+-            "mode": requestedMode,
+-            "phoneNumber.id": sanitizedPhoneID
+-        ]
++        }
++        guard var activePhoneID = currentPhoneID else {
++            throw DeveloperPortalError.invalid2FAResponse(
++                cause: "Apple did not return a trusted phone number ID. Use Apple Devices verification instead."
++            )
++        }
+ 
+-        var request = makeTwoFactorAuthRequest(url: Constants.URLs.phonePutURL(mode: requestedMode), context: context)
+-        request.httpMethod = "POST"
+-        request.httpBody = try PropertyListSerialization.data(fromPropertyList: [
+-            "serverInfo": serverInfo
+-        ], format: .xml, options: 0)
++        var didRetryWithAlternateID = false
++        var usedLegacyEndpoint = false
++        var lastStatusCode = 0
++        var lastData = Data()
+ 
+-        if let allHeaders = request.allHTTPHeaderFields {
+-            verboseLog("[SideSign] sendPhone2FACodeRequest HTTP headers: \(prettyJSONString(from: sanitizeHeadersForLogging(allHeaders)))")
+-        }
++        while true {
++            let result = try await sendPhone2FACodeRequestOnce(
++                mode: requestedMode,
++                phoneID: activePhoneID,
++                context: context,
++                legacy: usedLegacyEndpoint
++            )
++            lastStatusCode = result.statusCode
++            lastData = result.data
++
++            let rawStr = prettyJSONString(from: result.data)
++            verboseLog("[SideSign] sendPhone2FACodeRequest raw response (HTTP \(result.statusCode)): \(rawStr)")
++            try throwIfXMLUIErrorAlert(in: result.data, statusCode: result.statusCode, actionName: "sendPhone2FACodeRequest")
++
++            let responseDict = parsePlistOrJSON(result.data)
++            let serviceError = parseServiceError(from: responseDict)
++            let errorCode = serviceError?.code ?? 0
++            let errorMsg = serviceError?.message
++
++            if result.statusCode == HTTPStatusCodes.tooManyRequests
++                || errorCode == GrandSlamAuthErrorCodes.tooManyAttempts
++                || errorCode == GrandSlamAuthErrorCodes.tooManyCodesRequested
++                || errorCode == GrandSlamAuthErrorCodes.rateLimited
++            {
++                let msg = errorMsg ?? "Verification codes cannot be sent to this phone number at this time. Please try again later."
++                debugLog("[SideSign] sendPhone2FACodeRequest rate-limited (\(errorCode), HTTP \(result.statusCode)): \(msg)")
++                throw DeveloperPortalError.tooManyAttempts(cause: msg)
++            }
+ 
+-        let (data, response) = try await session.data(for: request)
+-        let httpResponse = response as? HTTPURLResponse
+-        let statusCode = httpResponse?.safeStatusCode ?? 0
++            if errorCode == -28248 {
++                let msg = errorMsg ?? "Apple could not send a verification code to this phone number."
++                debugLog("[SideSign] sendPhone2FACodeRequest unavailable (\(errorCode), HTTP \(result.statusCode)): \(msg)")
++                throw DeveloperPortalError.invalid2FAResponse(cause: msg)
++            }
+ 
+-        let rawStr = prettyJSONString(from: data)
+-        verboseLog("[SideSign] sendPhone2FACodeRequest raw response (HTTP \(statusCode)): \(rawStr)")
++            if errorCode == -22979 || errorCode == -22981 {
++                debugLog("[SideSign] sendPhone2FACodeRequest reports an active code challenge (\(errorCode)); continuing to code entry.")
++                break
++            }
+ 
+-        try throwIfXMLUIErrorAlert(in: data, statusCode: statusCode, actionName: "sendPhone2FACodeRequest")
++            if errorCode != 0 {
++                let msg = errorMsg ?? "Failed to request verification code from Apple."
++                debugLog("[SideSign] sendPhone2FACodeRequest error (\(errorCode), HTTP \(result.statusCode)): \(msg)")
++                throw ServerError.underlyingError(code: errorCode, message: msg)
++            }
+ 
+-        let responseDict = parsePlistOrJSON(data)
+-        let errorCode = responseDict?["ec"] as? Int ?? 0
+-        let errorMsg = (responseDict?["em"] as? String)
+-                   ?? ((responseDict?["Status"] as? [String: any Sendable])?["em"] as? String)
++            if result.statusCode == HTTPStatusCodes.preconditionFailed {
++                let parsedNumbers = parseTrustedPhoneNumbers(from: responseDict)
++                if !parsedNumbers.isEmpty {
++                    phoneNumbers = parsedNumbers
++                }
++                let alternateID = preferredPhoneID(from: responseDict, mode: requestedMode)
++                if let alternateID, alternateID != activePhoneID, !didRetryWithAlternateID {
++                    debugLog("[SideSign] Apple rejected phone ID \(activePhoneID); retrying with \(alternateID)")
++                    activePhoneID = alternateID
++                    didRetryWithAlternateID = true
++                    continue
++                }
++                if alternateID == activePhoneID {
++                    debugLog("[SideSign] Apple reports an active SMS challenge for phone ID \(activePhoneID); continuing to code entry.")
++                    break
++                }
++                throw DeveloperPortalError.invalid2FAResponse(
++                    cause: "Apple rejected the phone number ID and did not return a usable trusted phone number."
++                )
++            }
+ 
+-        if errorCode == GrandSlamAuthErrorCodes.tooManyAttempts
+-            || errorCode == GrandSlamAuthErrorCodes.tooManyCodesRequested
+-            || errorCode == GrandSlamAuthErrorCodes.rateLimited
+-            || statusCode == HTTPStatusCodes.tooManyRequests
+-        {
+-            let msg = errorMsg ?? "Verification codes cannot be sent to this phone number at this time. Please try again later."
+-            debugLog("[SideSign] sendPhone2FACodeRequest rate-limited (\(errorCode), HTTP \(statusCode)): \(msg)")
+-            throw DeveloperPortalError.tooManyAttempts(cause: msg)
+-        } else if errorCode != 0 {
+-            let msg = errorMsg ?? "Failed to request verification code from Apple."
+-            debugLog("[SideSign] sendPhone2FACodeRequest error (\(errorCode), HTTP \(statusCode)): \(msg)")
+-            throw ServerError.underlyingError(code: errorCode, message: msg)
+-        }
++            if !usedLegacyEndpoint
++                && (result.statusCode == HTTPStatusCodes.notFound
++                    || result.statusCode == HTTPStatusCodes.methodNotAllowed
++                    || result.statusCode == HTTPStatusCodes.unsupportedMediaType)
++            {
++                debugLog("[SideSign] Modern phone 2FA endpoint unavailable (HTTP \(result.statusCode)); trying legacy endpoint")
++                usedLegacyEndpoint = true
++                continue
++            }
+ 
+-        guard statusCode == HTTPStatusCodes.ok else {
+-            let reason = errorMsg ?? HTTPStatusCodes.localizedDescription(for: statusCode)
+-            debugLog("[SideSign] sendPhone2FACodeRequest failed (HTTP \(statusCode)): \(reason)")
+-            throw ServerError.badServerResponse(reason: reason, jsonPayload: rawStr)
++            guard result.statusCode == HTTPStatusCodes.ok || result.statusCode == HTTPStatusCodes.noContent else {
++                let reason = errorMsg ?? HTTPStatusCodes.localizedDescription(for: result.statusCode)
++                debugLog("[SideSign] sendPhone2FACodeRequest failed (HTTP \(result.statusCode)): \(reason)")
++                throw ServerError.badServerResponse(reason: reason, jsonPayload: rawStr)
++            }
++            break
+         }
+ 
++        let responseDict = parsePlistOrJSON(lastData)
+         var parsedNumbers = parseTrustedPhoneNumbers(from: responseDict)
+         if parsedNumbers.isEmpty {
+-            parsedNumbers = knownPhoneNumbers
++            parsedNumbers = phoneNumbers
+         }
+-        let singlePhoneDict = responseDict?["phoneNumber"] as? [String: any Sendable]
+-        let phoneListFirst = (responseDict?["phoneNumbers"] as? [[String: any Sendable]])?.first
+-        let trustedPhoneListFirst = (responseDict?["trustedPhoneNumbers"] as? [[String: any Sendable]])?.first
+-        let phoneDict = singlePhoneDict ?? phoneListFirst ?? trustedPhoneListFirst
+-
+-        let (xmluiServerPhoneID, xmluiServerMode) = parseXMLUIServerInfo(from: data)
+-
+-        let rawPhoneID = (phoneDict?["id"] as? CustomStringConvertible)?.description.trimmingCharacters(in: .whitespacesAndNewlines)
+-        let resolvedPhoneID: String? = (rawPhoneID?.isEmpty == false) ? rawPhoneID : xmluiServerPhoneID
+-        let resolvedRequestedID: String? = (requestedPhoneID?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false) ? requestedPhoneID : nil
+-
+-        let phoneID = resolvedPhoneID ?? resolvedRequestedID ?? parsedNumbers.first?.id ?? "1"
++        let phoneDict = rawPhoneNumberDictionaries(from: responseDict).first
++        let (xmluiServerPhoneID, xmluiServerMode) = parseXMLUIServerInfo(from: lastData)
++        let rawPhoneID = normalizedPhoneID(phoneDict?["id"])
++        let resolvedID = rawPhoneID ?? xmluiServerPhoneID ?? activePhoneID
+         let activeMode = (phoneDict?["mode"] as? String) ?? xmluiServerMode ?? requestedMode
+-
+-        let numberWithDialCode = phoneDict?["numberWithDialCode"] as? String
+-        let obfuscatedNumber = phoneDict?["obfuscatedNumber"] as? String
+-        let lastTwoDigits = (phoneDict?["lastTwoDigits"] as? String).map { "••\($0)" }
+-        let xmluiNumber = parseXMLUIObfuscatedNumber(from: data)
+-        let matchedNumber = parsedNumbers.first(where: { $0.id == phoneID })?.number
+-
+-        let numberObfuscated = numberWithDialCode
+-                            ?? obfuscatedNumber
+-                            ?? lastTwoDigits
++        let xmluiNumber = parseXMLUIObfuscatedNumber(from: lastData)
++        let matchedNumber = parsedNumbers.first(where: { $0.id == resolvedID })?.number
++        let numberObfuscated = phoneNumberDisplayIfPresent(from: phoneDict)
+                             ?? xmluiNumber
+                             ?? matchedNumber
+                             ?? ""
+-        if let idx = parsedNumbers.firstIndex(where: { $0.id == phoneID }), !numberObfuscated.isEmpty {
+-            parsedNumbers[idx] = TrustedPhoneNumber(id: phoneID, number: numberObfuscated)
+-        } else if parsedNumbers.isEmpty && !numberObfuscated.isEmpty {
+-            parsedNumbers = [TrustedPhoneNumber(id: phoneID, number: numberObfuscated)]
++
++        if let idx = parsedNumbers.firstIndex(where: { $0.id == resolvedID }) {
++            if !numberObfuscated.isEmpty {
++                parsedNumbers[idx] = TrustedPhoneNumber(id: resolvedID, number: numberObfuscated)
++            }
++        } else {
++            parsedNumbers.append(
++                TrustedPhoneNumber(
++                    id: resolvedID,
++                    number: numberObfuscated.isEmpty ? "Phone \(resolvedID)" : numberObfuscated
++                )
++            )
+         }
+-        debugLog("[SideSign] sendPhone2FACodeRequest received phone response (id: \(phoneID), mode: \(activeMode), number: \(numberObfuscated), total phones: \(parsedNumbers.count))")
++
++        debugLog("[SideSign] sendPhone2FACodeRequest received phone response (id: \(resolvedID), mode: \(activeMode), number: \(numberObfuscated), total phones: \(parsedNumbers.count))")
+ 
+         return TwoFactorAuthPhoneCodeResponse(
+-            phoneID: phoneID,
++            phoneID: resolvedID,
+             activeMode: activeMode,
+             phoneNumbers: parsedNumbers,
+-            statusCode: statusCode
++            statusCode: lastStatusCode
+         )
+     }
+ 
++    private func sendPhone2FACodeRequestOnce(mode: String,
++                                             phoneID: String,
++                                             context: TwoFactorAuthContext,
++                                             legacy: Bool) async throws -> (data: Data, statusCode: Int)
++    {
++        let request: URLRequest
++        if legacy {
++            var legacyRequest = makeTwoFactorAuthRequest(
++                url: Constants.URLs.phonePutURL(mode: mode),
++                context: context,
++                sms: false
++            )
++            legacyRequest.httpMethod = "POST"
++            legacyRequest.httpBody = try PropertyListSerialization.data(fromPropertyList: [
++                "serverInfo": ["mode": mode, "phoneNumber.id": phoneID]
++            ], format: .xml, options: 0)
++            request = legacyRequest
++        } else {
++            var modernRequest = makeTwoFactorAuthRequest(
++                url: Constants.URLs.phoneVerify,
++                context: context,
++                sms: true
++            )
++            modernRequest.httpMethod = "PUT"
++            let body: [String: Any] = [
++                "phoneNumber": ["id": jsonPhoneID(phoneID)],
++                "mode": mode
++            ]
++            modernRequest.httpBody = try JSONSerialization.data(withJSONObject: body, options: [])
++            request = modernRequest
++        }
++
++        if let allHeaders = request.allHTTPHeaderFields {
++            verboseLog("[SideSign] sendPhone2FACodeRequest HTTP headers: \(prettyJSONString(from: sanitizeHeadersForLogging(allHeaders)))")
++        }
++
++        let (data, response) = try await session.data(for: request)
++        return (data, (response as? HTTPURLResponse)?.safeStatusCode ?? 0)
++    }
++
++    private func jsonPhoneID(_ id: String) -> Any {
++        if let integer = Int(id) {
++            return integer
++        }
++        return id
++    }
++
+     private func validateTrustedDevice2FACode(code: String, context: TwoFactorAuthContext) async throws -> TwoFactorAuthValidationResult {
+         var verifyRequest = makeTwoFactorAuthRequest(url: Constants.URLs.grandSlamValidate, context: context)
+         verifyRequest.setValue(code, forHTTPHeaderField: "security-code")
+@@ -817,23 +1181,86 @@ public extension DeveloperPortal {
+                                       mode: String,
+                                       context: TwoFactorAuthContext) async throws -> TwoFactorAuthValidationResult
+     {
+-        var verifyRequest = makeTwoFactorAuthRequest(url: Constants.URLs.phoneSecurityCode, context: context)
+-        verifyRequest.httpMethod = "POST"
+-        verifyRequest.httpBody = try PropertyListSerialization.data(fromPropertyList: [
+-            "securityCode.code": code,
+-            "serverInfo": ["mode": mode, "phoneNumber.id": phoneID]
+-        ], format: .xml, options: 0)
+-
++        debugLog("[SideSign] Verifying secondary security code...")
++        let verifyRequest = try makePhoneCodeValidationRequest(
++            code: code,
++            phoneID: phoneID,
++            mode: mode,
++            context: context,
++            legacy: false
++        )
+         if let allHeaders = verifyRequest.allHTTPHeaderFields {
+             verboseLog("[SideSign] validatePhone2FACode HTTP headers: \(prettyJSONString(from: sanitizeHeadersForLogging(allHeaders)))")
+         }
+ 
+-        debugLog("[SideSign] Verifying secondary security code...")
+         let (verifyData, verifyResponse) = try await session.data(for: verifyRequest)
+         let verifyHttpResponse = verifyResponse as? HTTPURLResponse
+         let verifyStatusCode = verifyHttpResponse?.safeStatusCode ?? 0
+ 
+-        return try parseTwoFactorAuthVerifyResponse(data: verifyData, statusCode: verifyStatusCode, requirePeToken: true, httpResponse: verifyHttpResponse)
++        if verifyStatusCode == HTTPStatusCodes.notFound
++            || verifyStatusCode == HTTPStatusCodes.methodNotAllowed
++            || verifyStatusCode == HTTPStatusCodes.unsupportedMediaType
++        {
++            debugLog("[SideSign] Modern phone verification endpoint unavailable (HTTP \(verifyStatusCode)); trying legacy endpoint")
++            let legacyRequest = try makePhoneCodeValidationRequest(
++                code: code,
++                phoneID: phoneID,
++                mode: mode,
++                context: context,
++                legacy: true
++            )
++            let (legacyData, legacyResponse) = try await session.data(for: legacyRequest)
++            let legacyHTTPResponse = legacyResponse as? HTTPURLResponse
++            let legacyStatusCode = legacyHTTPResponse?.safeStatusCode ?? 0
++            return try parseTwoFactorAuthVerifyResponse(
++                data: legacyData,
++                statusCode: legacyStatusCode,
++                requirePeToken: true,
++                httpResponse: legacyHTTPResponse
++            )
++        }
++
++        return try parseTwoFactorAuthVerifyResponse(
++            data: verifyData,
++            statusCode: verifyStatusCode,
++            requirePeToken: false,
++            httpResponse: verifyHttpResponse
++        )
++    }
++
++    private func makePhoneCodeValidationRequest(code: String,
++                                                phoneID: String,
++                                                mode: String,
++                                                context: TwoFactorAuthContext,
++                                                legacy: Bool) throws -> URLRequest
++    {
++        if legacy {
++            var request = makeTwoFactorAuthRequest(
++                url: Constants.URLs.phoneSecurityCode,
++                context: context,
++                sms: false
++            )
++            request.httpMethod = "POST"
++            request.httpBody = try PropertyListSerialization.data(fromPropertyList: [
++                "securityCode.code": code,
++                "serverInfo": ["mode": mode, "phoneNumber.id": phoneID]
++            ], format: .xml, options: 0)
++            return request
++        }
++
++        var request = makeTwoFactorAuthRequest(
++            url: Constants.URLs.phoneSecurityCodeJSON,
++            context: context,
++            sms: true
++        )
++        request.httpMethod = "POST"
++        let body: [String: Any] = [
++            "securityCode": ["code": code],
++            "phoneNumber": ["id": jsonPhoneID(phoneID)],
++            "mode": mode
++        ]
++        request.httpBody = try JSONSerialization.data(withJSONObject: body, options: [])
++        return request
+     }
+ 
+     private func parseTwoFactorAuthVerifyResponse(data: Data,
+@@ -843,12 +1270,9 @@ public extension DeveloperPortal {
+     {
+         let verifyDictionary = parsePlistOrJSON(data)
+         let (xmluiTitle, xmluiMessage) = parseXMLUIAlertMessage(from: data)
+-        let errorCode = verifyDictionary?["ec"] as? Int ?? 0
+-        let statusDict = verifyDictionary?["Status"] as? [String: any Sendable]
+-        let errorMsg = (verifyDictionary?["em"] as? String)
+-                    ?? (statusDict?["em"] as? String)
+-                    ?? xmluiMessage
+-                    ?? xmluiTitle
++        let serviceError = parseServiceError(from: verifyDictionary)
++        let errorCode = serviceError?.code ?? 0
++        let errorMsg = serviceError?.message ?? xmluiMessage ?? xmluiTitle
+ 
+         if errorCode == GrandSlamAuthErrorCodes.tooManyAttempts
+             || errorCode == GrandSlamAuthErrorCodes.tooManyCodesRequested
+@@ -874,7 +1298,7 @@ public extension DeveloperPortal {
+             throw DeveloperPortalError.invalid2FAResponse(cause: message)
+         }
+ 
+-        guard statusCode == HTTPStatusCodes.ok else {
++        guard (200...299).contains(statusCode) else {
+             let rawStr = prettyJSONString(from: data)
+             let reason = errorMsg ?? HTTPStatusCodes.localizedDescription(for: statusCode)
+             debugLog("[SideSign] 2FA verification failed (HTTP \(statusCode)): \(reason) - body: \(rawStr)")
+@@ -885,7 +1309,7 @@ public extension DeveloperPortal {
+             guard httpResponse?.allHeaderFields.keys.contains(where: { ($0 as? String)?.lowercased() == "x-apple-pe-token" }) == true else {
+                 let rawStr = prettyJSONString(from: data)
+                 let reason = errorMsg ?? "Incorrect verification code or missing session token"
+-                debugLog("[SideSign] Secondary code verification failed (HTTP \(HTTPStatusCodes.ok) missing PE token header): \(reason) - Body: \(rawStr)")
++                debugLog("[SideSign] Secondary code verification failed (HTTP \(statusCode) missing PE token header): \(reason) - Body: \(rawStr)")
+                 return .retry(message: reason)
+             }
+         }
+@@ -893,7 +1317,7 @@ public extension DeveloperPortal {
+         return .success
+     }
+ 
+-    private func makeTwoFactorAuthRequest(url: URL, context: TwoFactorAuthContext) -> URLRequest {
++    private func makeTwoFactorAuthRequest(url: URL, context: TwoFactorAuthContext, sms: Bool = false) -> URLRequest {
+         let identityToken = "\(context.dsid):\(context.idmsToken)"
+         let encodedIdentityToken = Data(identityToken.utf8).base64EncodedString()
+ 
+@@ -901,17 +1325,17 @@ public extension DeveloperPortal {
+         let a = context.anisetteData
+         let h = customHeaders
+         let headers: [String: String] = [
+-            "Accept": "application/x-buddyml",
++            "Accept": sms ? "application/json" : "application/x-buddyml",
+             "Accept-Language": "en-us",
+-            "Content-Type": "application/x-plist",
+-            "User-Agent": h.developerServices.userAgent,
++            "Content-Type": sms ? "application/json" : "application/x-plist",
++            "User-Agent": h.grandSlam.userAgent,
+             "X-Apple-App-Info": h.grandSlam.authApp,
+             "X-Xcode-Version": context.xcodeVersion,
+             "X-Apple-Identity-Token": encodedIdentityToken,
+             "X-Apple-I-MD": a.oneTimePassword,
+             "X-Apple-I-MD-M": a.machineID,
+             "X-Mme-Device-Id": a.deviceID,
+-            "X-MMe-Client-Info": a.clientInfo,
++            "X-MMe-Client-Info": Constants.ClientInfo.grandSlamClientInfo,
+             "X-Apple-I-MD-LU": a.localUserID,
+             "X-Apple-I-MD-RINFO": a.routingInfo,
+             "X-Apple-I-SRL-NO": a.serialNumber,
+@@ -924,7 +1348,7 @@ public extension DeveloperPortal {
+         return request
+     }
+ 
+-    private func parsePlistOrJSON(_ data: Data) -> [String: any Sendable]? {
++    internal func parsePlistOrJSON(_ data: Data) -> [String: any Sendable]? {
+            (try? PropertyListSerialization.propertyList(from: data, format: nil)) as? [String: any Sendable]
+         ?? (try? JSONSerialization.jsonObject(with: data, options: [])) as? [String: any Sendable]
+     }
+diff --git a/Sources/DeveloperPortal/DeveloperPortalAPI.swift b/Sources/DeveloperPortal/DeveloperPortalAPI.swift
+index dfea7cc..87f2b8f 100644
+--- a/Sources/DeveloperPortal/DeveloperPortalAPI.swift
++++ b/Sources/DeveloperPortal/DeveloperPortalAPI.swift
+@@ -242,6 +242,8 @@ public final class DeveloperPortal: DeveloperPortalAPI, Sendable {
+ 
+     public static let shared = DeveloperPortal()
+ 
++    public typealias ResyncHandler = @Sendable (String) async throws -> AnisetteData
++
+     public var customHeaders: SideSignHeaders {
+         get { headersLock.withLock { cachedCustomHeaders } }
+         set { headersLock.withLock { cachedCustomHeaders = newValue } }
+@@ -249,6 +251,13 @@ public final class DeveloperPortal: DeveloperPortalAPI, Sendable {
+     private let headersLock = NSLock()
+     private nonisolated(unsafe) var cachedCustomHeaders: SideSignHeaders
+ 
++    public var resyncHandler: ResyncHandler? {
++        get { resyncHandlerLock.withLock { cachedResyncHandler } }
++        set { resyncHandlerLock.withLock { cachedResyncHandler = newValue } }
++    }
++    private let resyncHandlerLock = NSLock()
++    private nonisolated(unsafe) var cachedResyncHandler: ResyncHandler?
++
+     public let baseURL               = Constants.URLs.developerServicesBase
+     public let servicesBaseURL       = Constants.URLs.developerServicesV1Base
+     public let portalServicesBaseURL = Constants.URLs.developerPortalV1Base
+@@ -308,49 +317,58 @@ public final class DeveloperPortal: DeveloperPortalAPI, Sendable {
+         )
+ 
+         let url = URL(string: "\(requestURL.absoluteString)?clientId=\(h.developerServices.clientID)")!
+-        var request = URLRequest(url: url)
+-        request.httpMethod = "POST"
+-        request.httpBody = bodyData
+-
+-        let a = apiSession.anisetteData
+-        let headers: [String: String] = [
+-            "Content-Type": "text/x-xml-plist",
+-            "User-Agent": h.developerServices.userAgent,
+-            "Accept": "text/x-xml-plist",
+-            "Accept-Language": "en-us",
+-            "X-Apple-App-Info": h.grandSlam.authApp,
+-            "X-Xcode-Version": apiSession.xcodeVersion,
+-            "X-Apple-I-Identity-Id": apiSession.dsid,
+-            "X-Apple-GS-Token": apiSession.authToken,
+-            "X-Apple-I-MD-M": a.machineID,
+-            "X-Apple-I-MD": a.oneTimePassword,
+-            "X-Apple-I-MD-LU": a.localUserID,
+-            "X-Apple-I-MD-RINFO": a.routingInfo,
+-            "X-Mme-Device-Id": a.deviceID,
+-            "X-MMe-Client-Info": a.clientInfo,
+-            "X-Apple-I-Client-Time": a.clientTime,
+-            "X-Apple-Locale": a.locale,
+-            "X-Apple-I-Locale": a.locale,
+-            "X-Apple-I-TimeZone": a.timeZone
+-        ]
+-
+-        headers.forEach { request.setValue($1, forHTTPHeaderField: $0) }
+-
+-        verboseLog("[SideSign] sendRequest: \(url.absoluteString)")
+-        if let allHeaders = request.allHTTPHeaderFields {
+-            verboseLog("[SideSign] sendRequest HTTP headers: \(prettyJSONString(from: sanitizeHeadersForLogging(allHeaders)))")
+-        }
+-
+-        let (data, response): (Data, URLResponse)
++        let data: Data
++        let response: URLResponse
+         do {
+-            (data, response) = try await session.data(for: request)
++            let result = try await sendWithResync(session: apiSession) { currentSession in
++                var request = URLRequest(url: url)
++                request.httpMethod = "POST"
++                request.httpBody = bodyData
++
++                let a = currentSession.anisetteData
++                let headers: [String: String] = [
++                    "Content-Type": "text/x-xml-plist",
++                    "User-Agent": h.developerServices.userAgent,
++                    "Accept": "text/x-xml-plist",
++                    "Accept-Language": "en-us",
++                    "X-Apple-App-Info": h.grandSlam.authApp,
++                    "X-Xcode-Version": currentSession.xcodeVersion,
++                    "X-Apple-I-Identity-Id": currentSession.dsid,
++                    "X-Apple-GS-Token": currentSession.authToken,
++                    "X-Apple-I-MD-M": a.machineID,
++                    "X-Apple-I-MD": a.oneTimePassword,
++                    "X-Apple-I-MD-LU": a.localUserID,
++                    "X-Apple-I-MD-RINFO": a.routingInfo,
++                    "X-Mme-Device-Id": a.deviceID,
++                    "X-MMe-Client-Info": Constants.ClientInfo.xcodeClientInfo(from: a.clientInfo),
++                    "X-Apple-I-Client-Time": a.clientTime,
++                    "X-Apple-Locale": a.locale,
++                    "X-Apple-I-Locale": a.locale,
++                    "X-Apple-I-TimeZone": a.timeZone
++                ]
++                headers.forEach { request.setValue($1, forHTTPHeaderField: $0) }
++
++                verboseLog("[SideSign] sendRequest: \(url.absoluteString)")
++                if let allHeaders = request.allHTTPHeaderFields {
++                    verboseLog("[SideSign] sendRequest HTTP headers: \(prettyJSONString(from: sanitizeHeadersForLogging(allHeaders)))")
++                }
++                return request
++            }
++            data = result.data
++            response = result.response
+         } catch {
+             debugLog("[SideSign] sendRequest network error: \(error)")
+             throw error
+         }
+ 
+         let httpResponse = response as? HTTPURLResponse
+-        let statusCode = httpResponse?.statusCode ?? 0
++        let statusCode = httpResponse?.safeStatusCode ?? 0
++
++        if statusCode == HTTPStatusCodes.tooManyRequests {
++            throw DeveloperPortalError.tooManyAttempts(
++                cause: "Apple returned HTTP 429. Wait before retrying."
++            )
++        }
+ 
+         guard !data.isEmpty else {
+             if statusCode == HTTPStatusCodes.noContent || T.self == EmptyResponse.self {
+@@ -403,8 +421,6 @@ public final class DeveloperPortal: DeveloperPortalAPI, Sendable {
+                                            includeAnisette: Bool = true,
+                                            resultCodeHandler: ((Int, String) -> Error?)? = nil) async throws -> T
+     {
+-        var request = originalRequest
+-
+         var items = [URLQueryItem(name: "teamId", value: team.identifier)]
+         additionalParameters?.forEach { items.append(.init(name: $0, value: $1)) }
+ 
+@@ -413,59 +429,70 @@ public final class DeveloperPortal: DeveloperPortalAPI, Sendable {
+         let query = comps.query ?? ""
+ 
+         let bodyData = try JSONSerialization.data(withJSONObject: ["urlEncodedQueryParams": query])
+-        let methodOverride = request.httpMethod ?? "GET"
+-
+-        request.httpMethod = "POST"
+-        request.httpBody = bodyData
+-        request.setValue(methodOverride, forHTTPHeaderField: "X-HTTP-Method-Override")
++        let methodOverride = originalRequest.httpMethod ?? "GET"
+ 
+         let h = customHeaders
+-        var headers: [String: String] = [
+-            "Content-Type": "application/vnd.api+json",
+-            "User-Agent": h.developerServices.userAgent,
+-            "Accept": "application/vnd.api+json",
+-            "Accept-Language": "en-us",
+-            "X-Apple-App-Info": h.grandSlam.authApp,
+-            "X-Xcode-Version": apiSession.xcodeVersion,
+-            "X-Apple-I-Identity-Id": apiSession.dsid,
+-            "X-Apple-GS-Token": apiSession.authToken
+-        ]
+-
+-        if includeAnisette {
+-            let a = apiSession.anisetteData
+-            headers["X-Apple-I-MD-M"] = a.machineID
+-            headers["X-Apple-I-MD"] = a.oneTimePassword
+-            headers["X-Apple-I-MD-LU"] = a.localUserID
+-            headers["X-Apple-I-MD-RINFO"] = a.routingInfo
+-            headers["X-Mme-Device-Id"] = a.deviceID
+-            headers["X-MMe-Client-Info"] = a.clientInfo
+-            headers["X-Apple-I-Client-Time"] = a.clientTime
+-            headers["X-Apple-Locale"] = a.locale
+-            headers["X-Apple-I-Locale"] = a.locale
+-            headers["X-Apple-I-TimeZone"] = a.timeZone
+-        }
++        let data: Data
++        let response: URLResponse
++        do {
++            let result = try await sendWithResync(session: apiSession) { currentSession in
++                var request = originalRequest
++                request.httpMethod = "POST"
++                request.httpBody = bodyData
++                request.setValue(methodOverride, forHTTPHeaderField: "X-HTTP-Method-Override")
++
++                var headers: [String: String] = [
++                    "Content-Type": "application/vnd.api+json",
++                    "User-Agent": h.developerServices.userAgent,
++                    "Accept": "application/vnd.api+json",
++                    "Accept-Language": "en-us",
++                    "X-Apple-App-Info": h.grandSlam.authApp,
++                    "X-Xcode-Version": currentSession.xcodeVersion,
++                    "X-Apple-I-Identity-Id": currentSession.dsid,
++                    "X-Apple-GS-Token": currentSession.authToken
++                ]
++
++                if includeAnisette {
++                    let a = currentSession.anisetteData
++                    headers["X-Apple-I-MD-M"] = a.machineID
++                    headers["X-Apple-I-MD"] = a.oneTimePassword
++                    headers["X-Apple-I-MD-LU"] = a.localUserID
++                    headers["X-Apple-I-MD-RINFO"] = a.routingInfo
++                    headers["X-Mme-Device-Id"] = a.deviceID
++                    headers["X-MMe-Client-Info"] = Constants.ClientInfo.xcodeClientInfo(from: a.clientInfo)
++                    headers["X-Apple-I-Client-Time"] = a.clientTime
++                    headers["X-Apple-Locale"] = a.locale
++                    headers["X-Apple-I-Locale"] = a.locale
++                    headers["X-Apple-I-TimeZone"] = a.timeZone
++                }
+ 
+-        headers.forEach { request.setValue($1, forHTTPHeaderField: $0) }
++                headers.forEach { request.setValue($1, forHTTPHeaderField: $0) }
+ 
+-        verboseLog("[SideSign] sendServicesRequest to: \(request.url?.absoluteString ?? "unknown URL")")
+-        verboseLog("[SideSign] sendServicesRequest parameters: \(additionalParameters ?? [:])")
+-        if let allHeaders = request.allHTTPHeaderFields {
+-            verboseLog("[SideSign] sendServicesRequest HTTP headers: \(prettyJSONString(from: sanitizeHeadersForLogging(allHeaders)))")
+-        }
+-
+-        let (data, response): (Data, URLResponse)
+-        do {
+-            (data, response) = try await session.data(for: request)
++                verboseLog("[SideSign] sendServicesRequest to: \(request.url?.absoluteString ?? "unknown URL")")
++                verboseLog("[SideSign] sendServicesRequest parameters: \(additionalParameters ?? [:])")
++                if let allHeaders = request.allHTTPHeaderFields {
++                    verboseLog("[SideSign] sendServicesRequest HTTP headers: \(prettyJSONString(from: sanitizeHeadersForLogging(allHeaders)))")
++                }
++                return request
++            }
++            data = result.data
++            response = result.response
+         } catch {
+             debugLog("[SideSign] sendServicesRequest network error: \(error)")
+             throw error
+         }
+ 
+         let httpResponse = response as? HTTPURLResponse
+-        let statusCode = httpResponse?.statusCode ?? 0
++        let statusCode = httpResponse?.safeStatusCode ?? 0
+         let isDelete = methodOverride == "DELETE"
+         let isNoContent = statusCode == HTTPStatusCodes.noContent
+ 
++        if statusCode == HTTPStatusCodes.tooManyRequests {
++            throw DeveloperPortalError.tooManyAttempts(
++                cause: "Apple returned HTTP 429. Wait before retrying."
++            )
++        }
++
+         guard !data.isEmpty else {
+             if isDelete || isNoContent || T.self == EmptyResponse.self {
+                 verboseLog("[SideSign] sendServicesRequest: successful empty response for DELETE or \(HTTPStatusCodes.noContent)")
 diff --git a/Tests/SideSignTests/MacODAProviderTests.swift b/Tests/SideSignTests/MacODAProviderTests.swift
 new file mode 100644
 index 0000000..ba99966
@@ -2771,3 +3461,112 @@ index 0000000..ba99966
 +        #expect(FileManager.default.fileExists(atPath: libraryFile.path))
 +    }
 +}
+diff --git a/Tests/SideSignTests/SideSignTests.swift b/Tests/SideSignTests/SideSignTests.swift
+index 81e54fe..4403af5 100644
+--- a/Tests/SideSignTests/SideSignTests.swift
++++ b/Tests/SideSignTests/SideSignTests.swift
+@@ -7,6 +7,7 @@
+ //
+ 
+ import Testing
++import Foundation
+ @testable import SideSign
+ import CodeSignKit
+ import GSACryptoKit
+@@ -98,4 +99,96 @@ struct SideSignTests {
+         let decompressed = try reader.readCurrentFile()
+         #expect(decompressed == testContent)
+     }
++
++    @Test
++    func trustedPhoneNumbersParseStringAndNumericIDs() {
++        let portal = DeveloperPortal.shared
++        let payload: [String: any Sendable] = [
++            "trustedPhoneNumbers": [
++                ["id": "2", "numberWithDialCode": "+86 •••• 1234"] as [String: any Sendable],
++                ["id": 3, "lastTwoDigits": "56"] as [String: any Sendable]
++            ]
++        ]
++
++        let numbers = portal.parseTrustedPhoneNumbers(from: payload)
++        #expect(numbers.map(\.id) == ["2", "3"])
++        #expect(numbers[0].number == "+86 •••• 1234")
++        #expect(numbers[1].number == "••56")
++    }
++
++    @Test
++    func trustedPhoneNumbersParseNestedAndSingleShapes() {
++        let portal = DeveloperPortal.shared
++        let nested: [String: any Sendable] = [
++            "Status": [
++                "trustedPhoneNumbers": [
++                    ["id": 7, "numberWithDialCode": "+1 •••-•••-7890"] as [String: any Sendable]
++                ]
++            ] as [String: any Sendable]
++        ]
++        let single: [String: any Sendable] = [
++            "phoneNumber": [
++                "id": 9,
++                "obfuscatedNumber": "+44 •••• 9999"
++            ] as [String: any Sendable]
++        ]
++
++        #expect(portal.parseTrustedPhoneNumbers(from: nested).map(\.id) == ["7"])
++        #expect(portal.parseTrustedPhoneNumbers(from: single).map(\.id) == ["9"])
++        #expect(portal.parseTrustedPhoneNumbers(from: single).first?.number == "+44 •••• 9999")
++    }
++
++    @Test
++    func phoneIDResolutionNeverFallsBackToOne() {
++        let portal = DeveloperPortal.shared
++        let known = [TrustedPhoneNumber(id: "7", number: "Phone 7")]
++
++        #expect(portal.resolvedPhoneID(requested: "", known: []) == nil)
++        #expect(portal.resolvedPhoneID(requested: "   ", known: []) == nil)
++        #expect(portal.resolvedPhoneID(requested: nil, known: []) == nil)
++        #expect(portal.resolvedPhoneID(requested: nil, known: known) == "7")
++        #expect(portal.resolvedPhoneID(requested: " 2 ", known: known) == "2")
++    }
++
++    @Test
++    func phoneChallengePrefersRequestedPushMode() {
++        let portal = DeveloperPortal.shared
++        let challenge: [String: any Sendable] = [
++            "trustedPhoneNumbers": [
++                ["id": 3, "pushMode": "voice"] as [String: any Sendable],
++                ["id": 2, "pushMode": "sms"] as [String: any Sendable]
++            ]
++        ]
++
++        #expect(portal.preferredPhoneID(from: challenge, mode: "sms") == "2")
++        #expect(portal.preferredPhoneID(from: challenge, mode: "voice") == "3")
++    }
++
++    @Test
++    func serviceErrorParsingHandlesJSONAndPlistShapes() {
++        let portal = DeveloperPortal.shared
++        let json: [String: any Sendable] = [
++            "serviceErrors": [
++                ["code": "-28248", "message": "unavailable"] as [String: any Sendable]
++            ]
++        ]
++        let plist: [String: any Sendable] = [
++            "Status": ["ec": -21669, "em": "bad code"] as [String: any Sendable]
++        ]
++
++        #expect(portal.parseServiceError(from: json)?.code == -28248)
++        #expect(portal.parseServiceError(from: json)?.message == "unavailable")
++        #expect(portal.parseServiceError(from: plist)?.code == -21669)
++        #expect(portal.parseServiceError(from: plist)?.message == "bad code")
++    }
++
++    @Test
++    func grandSlamUsesCurrentMacIdentityAndJSONEndpoints() {
++        #expect(Constants.ClientInfo.grandSlamClientInfo.contains("<Mac OS X;27.2.1;26B131>"))
++        #expect(Constants.ClientInfo.grandSlamClientInfo.contains("com.apple.akd/1.0"))
++        #expect(Constants.GrandSlam.userAgent.contains("CFNetwork/3896.200.61"))
++        #expect(Constants.URLs.authOptions.absoluteString == "https://gsa.apple.com/auth")
++        #expect(Constants.URLs.phoneVerify.absoluteString == "https://gsa.apple.com/auth/verify/phone")
++        #expect(Constants.URLs.phoneSecurityCodeJSON.absoluteString == "https://gsa.apple.com/auth/verify/phone/securitycode")
++    }
+ }
