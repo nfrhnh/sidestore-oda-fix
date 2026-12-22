@@ -1,8 +1,8 @@
 diff --git a/.github/build_github.sh b/.github/build_github.sh
-index dfa913d..d4155a1 100644
+index dfa913d..e749f9b 100644
 --- a/.github/build_github.sh
 +++ b/.github/build_github.sh
-@@ -34,15 +34,23 @@ mv ./tmp/SideStoreSupport.framework Payload/LiveContainer.app/Frameworks
+@@ -34,15 +34,24 @@ mv ./tmp/SideStoreSupport.framework Payload/LiveContainer.app/Frameworks
  /usr/libexec/PlistBuddy -c "Add :NSUserActivityTypes:0 string RefreshAllIntent" ./Payload/LiveContainer.app/Info.plist
  /usr/libexec/PlistBuddy -c "Add :NSUserActivityTypes:1 string ViewAppIntent" ./Payload/LiveContainer.app/Info.plist
  
@@ -10,6 +10,7 @@ index dfa913d..d4155a1 100644
 -/usr/libexec/PlistBuddy -c "Add :PreferenceSpecifiers:3:Title string Open SideStore" ./Payload/LiveContainer.app/Settings.bundle/Root.plist
 -/usr/libexec/PlistBuddy -c "Add :PreferenceSpecifiers:3:Key string LCOpenSideStore" ./Payload/LiveContainer.app/Settings.bundle/Root.plist
 -/usr/libexec/PlistBuddy -c "Add :PreferenceSpecifiers:3:DefaultValue bool false" ./Payload/LiveContainer.app/Settings.bundle/Root.plist
++/usr/libexec/PlistBuddy -c "Add :PreferenceSpecifiers: dict" ./Payload/LiveContainer.app/Settings.bundle/Root.plist
 +/usr/libexec/PlistBuddy -c "Add :PreferenceSpecifiers:2:Type string PSToggleSwitchSpecifier" ./Payload/LiveContainer.app/Settings.bundle/Root.plist
 +/usr/libexec/PlistBuddy -c "Add :PreferenceSpecifiers:2:Title string Open SideStore" ./Payload/LiveContainer.app/Settings.bundle/Root.plist
 +/usr/libexec/PlistBuddy -c "Add :PreferenceSpecifiers:2:Key string LCOpenSideStore" ./Payload/LiveContainer.app/Settings.bundle/Root.plist
@@ -32,7 +33,7 @@ index dfa913d..d4155a1 100644
  cd ..
  
  # SideStore
-@@ -56,6 +64,7 @@ cp ./.github/sidelc/LCAppInfo.plist ./Payload/LiveContainer.app/Frameworks/SideS
+@@ -56,6 +65,7 @@ cp ./.github/sidelc/LCAppInfo.plist ./Payload/LiveContainer.app/Frameworks/SideS
  # copy intents
  cp ./Payload/LiveContainer.app/Frameworks/SideStoreApp.framework/Intents.intentdefinition ./Payload/LiveContainer.app/
  cp ./Payload/LiveContainer.app/Frameworks/SideStoreApp.framework/ViewApp.intentdefinition ./Payload/LiveContainer.app/
@@ -40,7 +41,7 @@ index dfa913d..d4155a1 100644
  cp -r ./Payload/LiveContainer.app/Frameworks/SideStoreApp.framework/Metadata.appintents ./Payload/LiveContainer.app/Metadata.appintents
  sed -i '' 's/9SideStore20RefreshAllAppsIntentV/16SideStoreSupport20RefreshAllAppsIntentV/g' ./Payload/LiveContainer.app/Metadata.appintents/extract.actionsdata
  sed -i '' 's/9SideStore26RefreshAllAppsWidgetIntentV/16SideStoreSupport26RefreshAllAppsWidgetIntentV/g' ./Payload/LiveContainer.app/Metadata.appintents/extract.actionsdata
-@@ -67,10 +76,10 @@ mv ./Payload/LiveContainer.app/Frameworks/SideStoreApp.framework/PlugIns/AltWidg
+@@ -67,10 +77,10 @@ mv ./Payload/LiveContainer.app/Frameworks/SideStoreApp.framework/PlugIns/AltWidg
  mv ./Payload/LiveContainer.app/PlugIns/LiveWidgetExtension.appex/AltWidgetExtension ./Payload/LiveContainer.app/PlugIns/LiveWidgetExtension.appex/LiveWidgetExtension
  
  # Sign
