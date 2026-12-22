@@ -3,9 +3,13 @@ name: Build LiveContainer+SideStore ODA Fix
 on:
   workflow_dispatch:
 
+permissions:
+  contents: read
+  actions: write
+
 jobs:
   build:
-    runs-on: xcode-27-xlarge
+    runs-on: xcode-27
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -60,3 +64,22 @@ jobs:
           name: LiveContainer+SideStore-oda-fix
           path: source/LiveContainer/LiveContainer+SideStore.ipa
           if-no-files-found: error
+
+  retry:
+    needs: build
+    if: failure() && github.run_attempt < 3
+    runs-on: ubuntu-latest
+    steps:
+      - name: Retry when no macOS runner was acquired
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          jobs="$(gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/jobs")"
+          build_steps="$(printf '%s' "$jobs" | jq '[.jobs[] | select(.name == "build") | .steps | length] | first')"
+          if [ "$build_steps" = "0" ]; then
+            echo "macOS build never acquired a runner; rerunning attempt ${{ github.run_attempt }}."
+            gh run rerun "${{ github.run_id }}" --failed
+          else
+            echo "macOS build ran steps and failed; not retrying."
+            exit 1
+          fi
