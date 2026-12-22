@@ -1,5 +1,5 @@
 diff --git a/.github/build_github.sh b/.github/build_github.sh
-index dfa913d..dec311a 100644
+index dfa913d..1f1ea45 100644
 --- a/.github/build_github.sh
 +++ b/.github/build_github.sh
 @@ -40,9 +40,17 @@ mv ./tmp/SideStoreSupport.framework Payload/LiveContainer.app/Frameworks
@@ -22,7 +22,15 @@ index dfa913d..dec311a 100644
  cd ..
  
  # SideStore
-@@ -73,4 +81,4 @@ find payloadlc/Payload -type d -name "_CodeSignature" -exec rm -r {} +
+@@ -67,10 +75,10 @@ mv ./Payload/LiveContainer.app/Frameworks/SideStoreApp.framework/PlugIns/AltWidg
+ mv ./Payload/LiveContainer.app/PlugIns/LiveWidgetExtension.appex/AltWidgetExtension ./Payload/LiveContainer.app/PlugIns/LiveWidgetExtension.appex/LiveWidgetExtension
+ 
+ # Sign
+-rm -r .zsign_cache
+-find payloadlc/Payload -type d -name "_CodeSignature" -exec rm -r {} +
++rm -rf .zsign_cache
++find Payload -type d -name "_CodeSignature" -exec rm -r {} +
+ 
  ldid -S.github/sidelc/LiveWidgetExtension_adhoc.xml ./Payload/LiveContainer.app/PlugIns/LiveWidgetExtension.appex/LiveWidgetExtension
  
  # package
