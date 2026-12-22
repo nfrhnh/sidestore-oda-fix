@@ -54,10 +54,16 @@
 - 使用真实 Apple provisioning 流程动态验证了 `ProvisioningEnd` → `SetIDMSRouting` → `headers`，以及 pending session 的 destroy 后重新 begin。
 - 修改过的 SideStore Swift 文件通过 `swiftc -parse`，构建脚本通过 `sh -n`。
 
-尚未在本机完成：
+已通过 GitHub Actions 的 macOS runner 完成完整 IPA 构建：
 
-- 完整 iOS App/IPA 构建和真机登录验证。当前主机是 Arch Linux，没有 `xcodebuild`/`xcrun` 和 iOS Swift SDK。
-- 在 macOS/Xcode 上按 [BUILD.md](BUILD.md) 构建后，才能得到可直接安装的修复 IPA。
+- 构建仓库：<https://github.com/nfrhnh/sidestore-oda-fix>
+- 构建运行：<https://github.com/nfrhnh/sidestore-oda-fix/actions/runs/51110382368>
+- 最终 IPA：`dist/LiveContainer+SideStore-oda-fix.ipa`
+- SHA-256：`0d7b8d28075d7857f43aaf90d707f0c923715aae469c10a0777343aad2fa5f96`
+
+尚未完成：
+
+- 真机登录验证。IPA 结构和 SideStore 二进制中的修复字符串已检查，但需要在 iPhone 上用 iLoader 安装后实际登录确认。
 
 ## 目录
 
