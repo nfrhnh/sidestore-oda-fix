@@ -115,17 +115,13 @@ struct ImportedAccount: Codable {
             }
         }
 
-        if let identifier = try container.decodeIfPresent(String.self, forKey: .anisetteIdentifier) {
-            self.anisetteIdentifier = identifier
-        } else {
-            self.anisetteIdentifier = try container.decode(String.self, forKey: .legacyLocalUser)
-        }
+        self.anisetteIdentifier = (try container.decodeIfPresent(String.self, forKey: .anisetteIdentifier))
+            ?? (try container.decodeIfPresent(String.self, forKey: .legacyLocalUser))
+            ?? ""
 
-        if let adiBlob = try container.decodeIfPresent(String.self, forKey: .anisetteAdiBlob) {
-            self.anisetteAdiBlob = adiBlob
-        } else {
-            self.anisetteAdiBlob = try container.decode(String.self, forKey: .legacyAdiPB)
-        }
+        self.anisetteAdiBlob = (try container.decodeIfPresent(String.self, forKey: .anisetteAdiBlob))
+            ?? (try container.decodeIfPresent(String.self, forKey: .legacyAdiPB))
+            ?? ""
     }
 
     func encode(to encoder: Encoder) throws {

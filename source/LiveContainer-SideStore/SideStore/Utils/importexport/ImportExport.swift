@@ -63,13 +63,32 @@ class ImportExport {
         return SymmetricKey(data: derivedKeyData)
     }
 
-    public static func exportAccount(password: String, includeApplePassword: Bool) throws -> Data {
-        guard let email = AuthManager.shared.currentAppleID,
-              let activeCert = CertificateManager.shared.activeCertificate,
-              let identifier = AnisetteConfigManager.shared.anisetteIdentifier,
-              let adiPB = AnisetteConfigManager.shared.anisetteAdiBlob else {
-            throw OperationError.invalidParameters("Account or signing data is missing.")
+    private static func exportAnisetteFields() throws -> (identifier: String, adiBlob: String) {
+        if UserDefaults.standard.useOnDeviceAnisette {
+            // On-Device MacODA keeps its identity in macadi/identity.json and macadi/store/.
+            // Those are device-local and re-provisioned automatically, so the portable backup
+            // only needs the account and certificate. Keep empty placeholders for compatibility.
+            return (
+                AnisetteConfigManager.shared.anisetteIdentifier ?? "",
+                AnisetteConfigManager.shared.anisetteAdiBlob ?? ""
+            )
         }
+
+        guard let identifier = AnisetteConfigManager.shared.anisetteIdentifier,
+              let adiPB = AnisetteConfigManager.shared.anisetteAdiBlob else {
+            throw OperationError.invalidParameters("Anisette data is missing. Open SideStore once to generate it, then try again.")
+        }
+        return (identifier, adiPB)
+    }
+
+    public static func exportAccount(password: String, includeApplePassword: Bool) throws -> Data {
+        guard let email = AuthManager.shared.currentAppleID else {
+            throw OperationError.invalidParameters("Apple ID account is missing. Please sign in first.")
+        }
+        guard let activeCert = CertificateManager.shared.activeCertificate else {
+            throw OperationError.invalidParameters("Signing certificate is missing. Complete sign-in and certificate provisioning first.")
+        }
+        let anisette = try exportAnisetteFields()
         
         if let applePass = AuthManager.shared.password, password == applePass {
             throw BackupEncryptionError.exportPasswordMatchesApplePassword
@@ -78,9 +97,9 @@ class ImportExport {
         let applePasswordToInclude = includeApplePassword ? AuthManager.shared.password : nil
         let account: ImportedAccount
         if let certPass = activeCert.password {
-            account = ImportedAccount(version: ImportedAccount.currentVersion, email: email, password: applePasswordToInclude, certificateData: activeCert.p12Data, certificatePassword: certPass, anisetteIdentifier: identifier, anisetteAdiBlob: adiPB)
+            account = ImportedAccount(version: ImportedAccount.currentVersion, email: email, password: applePasswordToInclude, certificateData: activeCert.p12Data, certificatePassword: certPass, anisetteIdentifier: anisette.identifier, anisetteAdiBlob: anisette.adiBlob)
         } else {
-            account = ImportedAccount(version: ImportedAccount.currentVersion, email: email, password: applePasswordToInclude, certificateData: activeCert.p12Data, anisetteIdentifier: identifier, anisetteAdiBlob: adiPB)
+            account = ImportedAccount(version: ImportedAccount.currentVersion, email: email, password: applePasswordToInclude, certificateData: activeCert.p12Data, anisetteIdentifier: anisette.identifier, anisetteAdiBlob: anisette.adiBlob)
         }
 
         let jsonData = try Foundation.JSONEncoder().encode(account)
@@ -123,8 +142,12 @@ class ImportExport {
             if let pass = account.password, !pass.isEmpty {
                 AuthManager.shared.password = pass
             }
-            AnisetteConfigManager.shared.anisetteAdiBlob = account.anisetteAdiBlob
-            AnisetteConfigManager.shared.anisetteIdentifier = account.anisetteIdentifier
+            if !account.anisetteAdiBlob.isEmpty {
+                AnisetteConfigManager.shared.anisetteAdiBlob = account.anisetteAdiBlob
+            }
+            if !account.anisetteIdentifier.isEmpty {
+                AnisetteConfigManager.shared.anisetteIdentifier = account.anisetteIdentifier
+            }
             
             let altCert = try CertificateManager.parse(account.certificateData, password: account.certificatePassword)
             try CertificateManager.shared.setActiveCertificate(altCert)
@@ -265,14 +288,13 @@ extension ImportExport {
         guard let email = AuthManager.shared.currentAppleID,
               let passwordStr = AuthManager.shared.password,
               let activeCert = CertificateManager.shared.activeCertificate,
-              let identifier = AnisetteConfigManager.shared.anisetteIdentifier,
-              let adiPB = AnisetteConfigManager.shared.anisetteAdiBlob else {
+              let anisette = try? exportAnisetteFields() else {
             return nil
         }
         if let certPass = activeCert.password {
-            return ImportedAccount(version: ImportedAccount.currentVersion, email: email, password: passwordStr, certificateData: activeCert.p12Data, certificatePassword: certPass, anisetteIdentifier: identifier, anisetteAdiBlob: adiPB)
+            return ImportedAccount(version: ImportedAccount.currentVersion, email: email, password: passwordStr, certificateData: activeCert.p12Data, certificatePassword: certPass, anisetteIdentifier: anisette.identifier, anisetteAdiBlob: anisette.adiBlob)
         } else {
-            return ImportedAccount(version: ImportedAccount.currentVersion, email: email, password: passwordStr, certificateData: activeCert.p12Data, anisetteIdentifier: identifier, anisetteAdiBlob: adiPB)
+            return ImportedAccount(version: ImportedAccount.currentVersion, email: email, password: passwordStr, certificateData: activeCert.p12Data, anisetteIdentifier: anisette.identifier, anisetteAdiBlob: anisette.adiBlob)
         }
     }
 
@@ -286,8 +308,12 @@ extension ImportExport {
         await AuthManager.shared.signOut()
         AuthManager.shared.currentAppleID = account.email
         AuthManager.shared.password = account.password
-        AnisetteConfigManager.shared.anisetteAdiBlob = account.anisetteAdiBlob
-        AnisetteConfigManager.shared.anisetteIdentifier = account.anisetteIdentifier
+        if !account.anisetteAdiBlob.isEmpty {
+            AnisetteConfigManager.shared.anisetteAdiBlob = account.anisetteAdiBlob
+        }
+        if !account.anisetteIdentifier.isEmpty {
+            AnisetteConfigManager.shared.anisetteIdentifier = account.anisetteIdentifier
+        }
         
         let altCert = try CertificateManager.parse(account.certificateData, password: account.certificatePassword)
         try CertificateManager.shared.setActiveCertificate(altCert)

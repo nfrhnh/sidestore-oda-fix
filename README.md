@@ -13,6 +13,7 @@
 7. “Reset adi.pb” 只清 Keychain 中的旧 `adi.pb`，没有清 macOS CoreADI 的 `identity.json` 和 `store/`。
 8. SideSign 的 2FA 手机号 ID 在拿不到真实值时回退为 `"1"`，并且仍使用旧 XML 接口和旧 macOS 身份；Apple 会返回 “No Trusted Phone Numbers”。
 9. Apple 自 2026-12-12 起校验 GrandSlam 的机型必须与 anisette 设备一致；把机型固定成 `MacBookPro17,1` 而 ODA 是 `MacBookPro13,2`，会在第一个 GrandSlam 请求返回 `-22410`。
+10. `Export Account` 仍要求旧远程 Anisette 的 `anisetteIdentifier` / `anisetteAdiBlob`；On-Device 模式把状态存在 `macadi/`，导致导出直接报 “Account or signing data is missing”。
 
 ## 修复内容
 
@@ -41,6 +42,7 @@
   - `OnDeviceAnisetteManager` 改用 `MacODAProvider`。
   - `AuthManager.signOut(keepAnisetteData: false)` 会清理 macOS CoreADI identity/store。
   - 更新 “Reset adi.pb” 提示文案。
+  - `Export Account` 在 On-Device 模式下不再要求旧的远程 Anisette 字段；远程模式保留原备份逻辑，证书缺失时给出明确错误。
 
 - `source/LiveContainer-SideStore`
   - 已同步上述 SideSign、SideStore 和 AnisetteKit 修复。
