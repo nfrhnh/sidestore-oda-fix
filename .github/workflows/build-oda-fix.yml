@@ -85,7 +85,7 @@ jobs:
           fi
           if [ "$build_steps" = "0" ] && { [ "$build_conclusion" = "cancelled" ] || [ "$build_conclusion" = "failure" ]; }; then
             echo "macOS build never acquired a runner; rerunning attempt ${{ github.run_attempt }}."
-            gh run rerun "${{ github.run_id }}" --job "$build_id"
+            gh run rerun "${{ github.run_id }}" --job "$build_id" -R "${{ github.repository }}"
           else
             echo "macOS build ran steps or was cancelled manually; not retrying."
             exit 1
