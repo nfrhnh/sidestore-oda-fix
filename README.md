@@ -75,11 +75,7 @@
 真机验证结果：
 
 - 已在 iPhone 上用 iLoader 覆盖安装 `71957389...` 版本，确认登录和 SMS 2FA 恢复正常（`-22410` 修复生效）。
-- 本版新增的 `Export Account` On-Device 修复尚未做真机验证。
-
-尚未完成：
-
-- 在 iPhone 上用 iLoader 安装本版 IPA，验证 `Export Account` 不再报 `Account or signing data is missing`。
+- 已在 iPhone 上用 iLoader 覆盖安装 `15c480ee...` 版本，确认 `Export Account` 不再报 `Account or signing data is missing`。
 
 ## 维护
 
