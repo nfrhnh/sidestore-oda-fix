@@ -1703,17 +1703,17 @@ public enum CommandHandler {
                     case .trustedDevice:
                         options.append(("Apple Devices\(tag)", .requestTrustedDevice))
                     case .sms:
-                        guard let phone = phoneNumbers.first else { continue }
-                        let phoneStr = phone.number.isEmpty ? "" : " (\(phone.number))"
-                        options.append(("Text Message (SMS)\(phoneStr)\(tag)", .requestSMS(phoneID: phone.id)))
+                        let phone = phoneNumbers.first
+                        let phoneStr = (phone?.number.isEmpty == false) ? " (\(phone!.number))" : ""
+                        options.append(("Text Message (SMS)\(phoneStr)\(tag)", .requestSMS(phoneID: phone?.id ?? "")))
                     case .voice:
-                        guard let phone = phoneNumbers.first else { continue }
-                        let phoneStr = phone.number.isEmpty ? "" : " (\(phone.number))"
-                        options.append(("Phone Call\(phoneStr)\(tag)", .requestVoice(phoneID: phone.id)))
+                        let phone = phoneNumbers.first
+                        let phoneStr = (phone?.number.isEmpty == false) ? " (\(phone!.number))" : ""
+                        options.append(("Phone Call\(phoneStr)\(tag)", .requestVoice(phoneID: phone?.id ?? "")))
                 }
             }
             if phoneNumbers.isEmpty {
-                print("  Apple did not return any trusted phone numbers; only Apple Devices is available.")
+                print("  Apple did not return the trusted phone list yet; selecting SMS or Phone Call will ask Apple for the current trusted number.")
             }
             for (idx, opt) in options.enumerated() {
                 print("  [\(idx + 1)] \(opt.title)")

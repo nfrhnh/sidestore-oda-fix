@@ -29,8 +29,8 @@
   - HTTP 434 / `-22421` 的 resync 最多一次，`answerResync` 不会递归重试。
   - 增加 `resetProvisioningState()`，只清 `identity.json` 和 `store/`，保留已下载的 CoreADI 库。
   - GSA 登录请求改用当前 GrandSlam User-Agent 和 macOS 身份，避免旧身份导致的 503 和 2FA 循环。
-  - 2FA 先请求 `GET https://gsa.apple.com/auth` 获取真实 `trustedPhoneNumbers`，不再回退 `phoneNumber.id=1`。
-  - 手机 2FA 改用 `PUT https://gsa.apple.com/auth/verify/phone` JSON 接口；遇到 412 时解析 Apple 返回的真实手机号 ID 并重试一次。
+  - 2FA 先请求 `GET https://gsa.apple.com/auth` 获取真实 `trustedPhoneNumbers`；拿不到列表时仍允许选 SMS/Phone Call，并用 `PUT /auth/verify/phone` 探测真实手机号 ID。
+  - 手机 2FA 改用 `PUT https://gsa.apple.com/auth/verify/phone` JSON 接口；遇到 412 时解析 Apple 返回的真实手机号 ID 并重试一次。最终请求只使用真实 ID，不静默使用 `"1"`。
   - 手机验证码改用 `POST https://gsa.apple.com/auth/verify/phone/securitycode` JSON 接口，并保留旧接口作为兼容回退。
   - GrandSlam 请求统一使用当前 macOS 身份 `<MacBookPro17,1> <Mac OS X;27.2.1;26B131> <com.apple.AuthKit/1 (com.apple.akd/1.0)>` 和 `akd/1.0 CFNetwork/3896.200.61 Darwin/27.2.0`。
   - 默认 `X-Xcode-Version` 更新为 `27.0 (27A5218g)`，并迁移旧的 GrandSlam User-Agent 配置。
@@ -44,7 +44,7 @@
 
 - `source/LiveContainer-SideStore`
   - 已同步上述 SideSign、SideStore 和 AnisetteKit 修复。
-  - 无受信任手机号时，UI 和 CLI 只提供 Apple Devices 验证，不再发送伪造的手机号 ID。
+  - 拿不到手机号列表时，UI 和 CLI 仍允许选 SMS/Phone Call，通过现代接口探测真实 ID；如果 Apple 明确表示没有受信任手机号，会提示先在 Apple ID 设置里添加。
   - `Dependencies/SideSign/Package.swift` 改为本地 `../AnisetteKit`。
   - 已移除 Xcode workspace `Package.resolved` 中的远端 AnisetteKit pin。
   - `Dependencies/AnisetteKit` 是 `source/AnisetteKit` 的完整副本，包含 `Vendor/UnicornTCI.xcframework`。
@@ -57,8 +57,8 @@
 已在 Linux 上完成：
 
 - `AnisetteKit` 完整编译通过。
-- `SideSign` 完整编译通过，20 个测试全部通过（Docker `swift:6.0-noble`，Swift 6.0.3）。
-- `LiveContainer-SideStore/Dependencies/SideSign` 完整编译通过，20 个测试全部通过。
+- `SideSign` 完整编译通过，21 个测试全部通过（Docker `swift:6.0-noble`，Swift 6.0.3）。
+- `LiveContainer-SideStore/Dependencies/SideSign` 完整编译通过，21 个测试全部通过。
 - 使用真实 Apple provisioning 流程动态验证了 `ProvisioningEnd` → `SetIDMSRouting` → `headers`，以及 pending session 的 destroy 后重新 begin。
 - 修改过的 SideStore Swift 文件通过 `swiftc -parse`，构建脚本通过 `sh -n`。
 

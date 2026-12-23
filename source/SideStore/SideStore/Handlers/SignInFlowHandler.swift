@@ -347,7 +347,7 @@ class SignInFlowHandler: AnyObject, SignInHandler, AnisetteServerHandler {
         let alert = UIAlertController(
             title: NSLocalizedString("Verification Method", comment: ""),
             message: phoneNumbers.isEmpty
-                ? NSLocalizedString("Apple did not return any trusted phone numbers. Use Apple Devices to receive your verification code.", comment: "")
+                ? NSLocalizedString("Apple did not return the trusted phone list yet. Selecting SMS or Phone Call will ask Apple for the current trusted number.", comment: "")
                 : NSLocalizedString("How would you like to receive your verification code?", comment: ""),
             preferredStyle: .alert
         )
@@ -370,10 +370,6 @@ class SignInFlowHandler: AnyObject, SignInHandler, AnisetteServerHandler {
                 continuation.resume(returning: .cancel)
                 return
             }
-            guard !phoneNumbers.isEmpty else {
-                continuation.resume(returning: .cancel)
-                return
-            }
             if phoneNumbers.count > 1 {
                 self.showPhoneNumberSelectionDialog(phoneNumbers: phoneNumbers, activeID: activeID, mode: .sms, continuation: continuation)
             } else {
@@ -381,7 +377,6 @@ class SignInFlowHandler: AnyObject, SignInHandler, AnisetteServerHandler {
                 continuation.resume(returning: .requestSMS(phoneID: targetID))
             }
         }
-        smsAction.isEnabled = !phoneNumbers.isEmpty
         alert.addAction(smsAction)
 
         let isVoiceDefault = (preferredMode == .voice)
@@ -393,10 +388,6 @@ class SignInFlowHandler: AnyObject, SignInHandler, AnisetteServerHandler {
                 continuation.resume(returning: .cancel)
                 return
             }
-            guard !phoneNumbers.isEmpty else {
-                continuation.resume(returning: .cancel)
-                return
-            }
             if phoneNumbers.count > 1 {
                 self.showPhoneNumberSelectionDialog(phoneNumbers: phoneNumbers, activeID: activeID, mode: .voice, continuation: continuation)
             } else {
@@ -404,7 +395,6 @@ class SignInFlowHandler: AnyObject, SignInHandler, AnisetteServerHandler {
                 continuation.resume(returning: .requestVoice(phoneID: targetID))
             }
         }
-        voiceAction.isEnabled = !phoneNumbers.isEmpty
         alert.addAction(voiceAction)
 
         alert.addAction(UIAlertAction(title: systemLocalizedString("Cancel"), style: .cancel) { _ in
@@ -415,9 +405,9 @@ class SignInFlowHandler: AnyObject, SignInHandler, AnisetteServerHandler {
         case .trustedDevice:
             alert.preferredAction = trustedDeviceAction
         case .sms:
-            alert.preferredAction = phoneNumbers.isEmpty ? trustedDeviceAction : smsAction
+            alert.preferredAction = smsAction
         case .voice:
-            alert.preferredAction = phoneNumbers.isEmpty ? trustedDeviceAction : voiceAction
+            alert.preferredAction = voiceAction
         }
 
         self.present(alert)

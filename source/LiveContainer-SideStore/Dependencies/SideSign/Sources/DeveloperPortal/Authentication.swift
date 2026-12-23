@@ -840,7 +840,7 @@ public extension DeveloperPortal {
             }
         }
 
-        let preferredMode: TwoFactorDeliveryMode = (isTrustedDevice || phoneNumbers.isEmpty) ? .trustedDevice : .sms
+        let preferredMode: TwoFactorDeliveryMode = isTrustedDevice ? .trustedDevice : .sms
 
         var currentRequest: TwoFactorRequest = codeAlreadySent
             ? .trustedDevice(error: nil)
@@ -971,16 +971,28 @@ public extension DeveloperPortal {
         var phoneNumbers = knownPhoneNumbers
         var currentPhoneID = resolvedPhoneID(requested: requestedPhoneID, known: phoneNumbers)
         if currentPhoneID == nil {
-            let fetched = try await fetchTrustedPhoneNumbers(context: context)
-            if !fetched.isEmpty {
-                phoneNumbers = fetched
-                currentPhoneID = fetched.first?.id
+            do {
+                let fetched = try await fetchTrustedPhoneNumbers(context: context)
+                if !fetched.isEmpty {
+                    phoneNumbers = fetched
+                    currentPhoneID = fetched.first?.id
+                }
+            } catch {
+                debugLog("[SideSign] Could not fetch trusted phone numbers before phone request: \(error)")
             }
         }
-        guard var activePhoneID = currentPhoneID else {
-            throw DeveloperPortalError.invalid2FAResponse(
-                cause: "Apple did not return a trusted phone number ID. Use Apple Devices verification instead."
-            )
+
+        var usingProbeID = false
+        var activePhoneID: String
+        if let currentPhoneID {
+            activePhoneID = currentPhoneID
+        } else {
+            // Apple's phone endpoint returns 412 with the real trustedPhoneNumbers
+            // when the requested id is unknown. Use "1" only as a discovery probe;
+            // the final code request is always made with the id Apple returns.
+            activePhoneID = "1"
+            usingProbeID = true
+            debugLog("[SideSign] No trusted phone list available; probing phone endpoint with id 1")
         }
 
         var didRetryWithAlternateID = false
@@ -1043,6 +1055,7 @@ public extension DeveloperPortal {
                 if let alternateID, alternateID != activePhoneID, !didRetryWithAlternateID {
                     debugLog("[SideSign] Apple rejected phone ID \(activePhoneID); retrying with \(alternateID)")
                     activePhoneID = alternateID
+                    usingProbeID = false
                     didRetryWithAlternateID = true
                     continue
                 }
@@ -1051,11 +1064,12 @@ public extension DeveloperPortal {
                     break
                 }
                 throw DeveloperPortalError.invalid2FAResponse(
-                    cause: "Apple rejected the phone number ID and did not return a usable trusted phone number."
+                    cause: "Apple did not return a usable trusted phone number. Add a trusted phone number to this Apple ID or use Apple Devices instead."
                 )
             }
 
-            if !usedLegacyEndpoint
+            if !usingProbeID
+                && !usedLegacyEndpoint
                 && (result.statusCode == HTTPStatusCodes.notFound
                     || result.statusCode == HTTPStatusCodes.methodNotAllowed
                     || result.statusCode == HTTPStatusCodes.unsupportedMediaType)
@@ -1063,6 +1077,16 @@ public extension DeveloperPortal {
                 debugLog("[SideSign] Modern phone 2FA endpoint unavailable (HTTP \(result.statusCode)); trying legacy endpoint")
                 usedLegacyEndpoint = true
                 continue
+            }
+
+            if usingProbeID
+                && (result.statusCode == HTTPStatusCodes.notFound
+                    || result.statusCode == HTTPStatusCodes.methodNotAllowed
+                    || result.statusCode == HTTPStatusCodes.unsupportedMediaType)
+            {
+                throw DeveloperPortalError.invalid2FAResponse(
+                    cause: "Apple did not return a trusted phone number list. Add a trusted phone number to this Apple ID or use Apple Devices instead."
+                )
             }
 
             guard result.statusCode == HTTPStatusCodes.ok || result.statusCode == HTTPStatusCodes.noContent else {

@@ -165,6 +165,28 @@ struct SideSignTests {
     }
 
     @Test
+    func probeChallengeReturnsTheRealPhoneID() {
+        let portal = DeveloperPortal.shared
+        let challenge: [String: any Sendable] = [
+            "mode": "sms",
+            "type": "verification",
+            "authenticationType": "hsa2",
+            "trustedPhoneNumbers": [
+                ["id": 2, "pushMode": "sms", "numberWithDialCode": "+1 •••-•••-1234"] as [String: any Sendable]
+            ],
+            "trustedPhoneNumber": [
+                "id": 2,
+                "pushMode": "sms",
+                "numberWithDialCode": "+1 •••-•••-1234"
+            ] as [String: any Sendable],
+            "securityCode": ["length": 6] as [String: any Sendable]
+        ]
+
+        #expect(portal.preferredPhoneID(from: challenge, mode: "sms") == "2")
+        #expect(portal.parseTrustedPhoneNumbers(from: challenge).map(\.id) == ["2"])
+    }
+
+    @Test
     func serviceErrorParsingHandlesJSONAndPlistShapes() {
         let portal = DeveloperPortal.shared
         let json: [String: any Sendable] = [

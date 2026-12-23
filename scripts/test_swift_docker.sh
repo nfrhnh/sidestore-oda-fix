@@ -38,6 +38,7 @@ docker run --rm --network host \
   -v "$BUILD_VOLUME:/build" \
   -w /workspace/source/LiveContainer-SideStore/Dependencies/SideSign \
   "$IMAGE" sh -c '
-    cc -shared -fPIC -o /tmp/unicorn-stub/libunicorn.so /tmp/unicorn-stub/unicorn_stub.c
+    set -e
+    clang -shared -fPIC -o /tmp/unicorn-stub/libunicorn.so /tmp/unicorn-stub/unicorn_stub.c
     swift test --scratch-path /build
   '

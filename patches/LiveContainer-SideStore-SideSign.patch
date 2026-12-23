@@ -1,5 +1,5 @@
 diff --git a/CLI/CommandHandler.swift b/CLI/CommandHandler.swift
-index e199e8b..5c18431 100644
+index e199e8b..55e8853 100644
 --- a/CLI/CommandHandler.swift
 +++ b/CLI/CommandHandler.swift
 @@ -1703,15 +1703,18 @@ public enum CommandHandler {
@@ -9,20 +9,20 @@ index e199e8b..5c18431 100644
 -                        let targetID = phoneNumbers.first?.id ?? "1"
 -                        let phoneStr = (phoneNumbers.first?.number.isEmpty == false) ? " (\(phoneNumbers.first!.number))" : ""
 -                        options.append(("Text Message (SMS)\(phoneStr)\(tag)", .requestSMS(phoneID: targetID)))
-+                        guard let phone = phoneNumbers.first else { continue }
-+                        let phoneStr = phone.number.isEmpty ? "" : " (\(phone.number))"
-+                        options.append(("Text Message (SMS)\(phoneStr)\(tag)", .requestSMS(phoneID: phone.id)))
++                        let phone = phoneNumbers.first
++                        let phoneStr = (phone?.number.isEmpty == false) ? " (\(phone!.number))" : ""
++                        options.append(("Text Message (SMS)\(phoneStr)\(tag)", .requestSMS(phoneID: phone?.id ?? "")))
                      case .voice:
 -                        let targetID = phoneNumbers.first?.id ?? "1"
 -                        let phoneStr = (phoneNumbers.first?.number.isEmpty == false) ? " (\(phoneNumbers.first!.number))" : ""
 -                        options.append(("Phone Call\(phoneStr)\(tag)", .requestVoice(phoneID: targetID)))
-+                        guard let phone = phoneNumbers.first else { continue }
-+                        let phoneStr = phone.number.isEmpty ? "" : " (\(phone.number))"
-+                        options.append(("Phone Call\(phoneStr)\(tag)", .requestVoice(phoneID: phone.id)))
++                        let phone = phoneNumbers.first
++                        let phoneStr = (phone?.number.isEmpty == false) ? " (\(phone!.number))" : ""
++                        options.append(("Phone Call\(phoneStr)\(tag)", .requestVoice(phoneID: phone?.id ?? "")))
                  }
              }
 +            if phoneNumbers.isEmpty {
-+                print("  Apple did not return any trusted phone numbers; only Apple Devices is available.")
++                print("  Apple did not return the trusted phone list yet; selecting SMS or Phone Call will ask Apple for the current trusted number.")
 +            }
              for (idx, opt) in options.enumerated() {
                  print("  [\(idx + 1)] \(opt.title)")
@@ -1721,7 +1721,7 @@ index 0000000..a75c9d4
 +    }
 +}
 diff --git a/Sources/DeveloperPortal/Authentication.swift b/Sources/DeveloperPortal/Authentication.swift
-index 0b8e0f2..d3d336b 100644
+index 0b8e0f2..913c4bc 100644
 --- a/Sources/DeveloperPortal/Authentication.swift
 +++ b/Sources/DeveloperPortal/Authentication.swift
 @@ -27,23 +27,7 @@ public extension DeveloperPortal {
@@ -2197,7 +2197,7 @@ index 0b8e0f2..d3d336b 100644
      private func parseXMLUIAlertMessage(from data: Data) -> (title: String?, message: String?) {
          guard let str = String(data: data, encoding: .utf8) else { return (nil, nil) }
          if str.contains("<pinView") {
-@@ -595,8 +832,15 @@ public extension DeveloperPortal {
+@@ -595,6 +832,13 @@ public extension DeveloperPortal {
          if phoneNumbers.isEmpty, let statusDictionary {
              phoneNumbers = parseTrustedPhoneNumbers(from: statusDictionary)
          }
@@ -2209,11 +2209,8 @@ index 0b8e0f2..d3d336b 100644
 +            }
 +        }
  
--        let preferredMode: TwoFactorDeliveryMode = isTrustedDevice ? .trustedDevice : .sms
-+        let preferredMode: TwoFactorDeliveryMode = (isTrustedDevice || phoneNumbers.isEmpty) ? .trustedDevice : .sms
+         let preferredMode: TwoFactorDeliveryMode = isTrustedDevice ? .trustedDevice : .sms
  
-         var currentRequest: TwoFactorRequest = codeAlreadySent
-             ? .trustedDevice(error: nil)
 @@ -664,6 +908,35 @@ public extension DeveloperPortal {
          }
      }
@@ -2250,7 +2247,7 @@ index 0b8e0f2..d3d336b 100644
      private func sendTrustedDevice2FACodeRequest(context: TwoFactorAuthContext) async throws {
          debugLog("[SideSign] Requesting trusted device 2FA code...")
          verboseLog("[SideSign] sendTrustedDevice2FACodeRequest for dsid: \(context.dsid)")
-@@ -695,107 +968,198 @@ public extension DeveloperPortal {
+@@ -695,107 +968,222 @@ public extension DeveloperPortal {
          debugLog("[SideSign] Requesting secondary/phone 2FA code (mode: \(requestedMode), phoneID: \(requestedPhoneID ?? "auto"))...")
          verboseLog("[SideSign] sendPhone2FACodeRequest for dsid: \(context.dsid), requestedMode: \(requestedMode), phoneID: \(requestedPhoneID ?? "nil")")
  
@@ -2260,23 +2257,34 @@ index 0b8e0f2..d3d336b 100644
 +        var phoneNumbers = knownPhoneNumbers
 +        var currentPhoneID = resolvedPhoneID(requested: requestedPhoneID, known: phoneNumbers)
 +        if currentPhoneID == nil {
-+            let fetched = try await fetchTrustedPhoneNumbers(context: context)
-+            if !fetched.isEmpty {
-+                phoneNumbers = fetched
-+                currentPhoneID = fetched.first?.id
++            do {
++                let fetched = try await fetchTrustedPhoneNumbers(context: context)
++                if !fetched.isEmpty {
++                    phoneNumbers = fetched
++                    currentPhoneID = fetched.first?.id
++                }
++            } catch {
++                debugLog("[SideSign] Could not fetch trusted phone numbers before phone request: \(error)")
              }
 -            return "1"
 -        }()
--
++        }
+ 
 -        let serverInfo: [String: any Sendable] = [
 -            "mode": requestedMode,
 -            "phoneNumber.id": sanitizedPhoneID
 -        ]
-+        }
-+        guard var activePhoneID = currentPhoneID else {
-+            throw DeveloperPortalError.invalid2FAResponse(
-+                cause: "Apple did not return a trusted phone number ID. Use Apple Devices verification instead."
-+            )
++        var usingProbeID = false
++        var activePhoneID: String
++        if let currentPhoneID {
++            activePhoneID = currentPhoneID
++        } else {
++            // Apple's phone endpoint returns 412 with the real trustedPhoneNumbers
++            // when the requested id is unknown. Use "1" only as a discovery probe;
++            // the final code request is always made with the id Apple returns.
++            activePhoneID = "1"
++            usingProbeID = true
++            debugLog("[SideSign] No trusted phone list available; probing phone endpoint with id 1")
 +        }
  
 -        var request = makeTwoFactorAuthRequest(url: Constants.URLs.phonePutURL(mode: requestedMode), context: context)
@@ -2357,6 +2365,7 @@ index 0b8e0f2..d3d336b 100644
 +                if let alternateID, alternateID != activePhoneID, !didRetryWithAlternateID {
 +                    debugLog("[SideSign] Apple rejected phone ID \(activePhoneID); retrying with \(alternateID)")
 +                    activePhoneID = alternateID
++                    usingProbeID = false
 +                    didRetryWithAlternateID = true
 +                    continue
 +                }
@@ -2365,7 +2374,7 @@ index 0b8e0f2..d3d336b 100644
 +                    break
 +                }
 +                throw DeveloperPortalError.invalid2FAResponse(
-+                    cause: "Apple rejected the phone number ID and did not return a usable trusted phone number."
++                    cause: "Apple did not return a usable trusted phone number. Add a trusted phone number to this Apple ID or use Apple Devices instead."
 +                )
 +            }
  
@@ -2382,7 +2391,8 @@ index 0b8e0f2..d3d336b 100644
 -            debugLog("[SideSign] sendPhone2FACodeRequest error (\(errorCode), HTTP \(statusCode)): \(msg)")
 -            throw ServerError.underlyingError(code: errorCode, message: msg)
 -        }
-+            if !usedLegacyEndpoint
++            if !usingProbeID
++                && !usedLegacyEndpoint
 +                && (result.statusCode == HTTPStatusCodes.notFound
 +                    || result.statusCode == HTTPStatusCodes.methodNotAllowed
 +                    || result.statusCode == HTTPStatusCodes.unsupportedMediaType)
@@ -2396,6 +2406,16 @@ index 0b8e0f2..d3d336b 100644
 -            let reason = errorMsg ?? HTTPStatusCodes.localizedDescription(for: statusCode)
 -            debugLog("[SideSign] sendPhone2FACodeRequest failed (HTTP \(statusCode)): \(reason)")
 -            throw ServerError.badServerResponse(reason: reason, jsonPayload: rawStr)
++            if usingProbeID
++                && (result.statusCode == HTTPStatusCodes.notFound
++                    || result.statusCode == HTTPStatusCodes.methodNotAllowed
++                    || result.statusCode == HTTPStatusCodes.unsupportedMediaType)
++            {
++                throw DeveloperPortalError.invalid2FAResponse(
++                    cause: "Apple did not return a trusted phone number list. Add a trusted phone number to this Apple ID or use Apple Devices instead."
++                )
++            }
++
 +            guard result.statusCode == HTTPStatusCodes.ok || result.statusCode == HTTPStatusCodes.noContent else {
 +                let reason = errorMsg ?? HTTPStatusCodes.localizedDescription(for: result.statusCode)
 +                debugLog("[SideSign] sendPhone2FACodeRequest failed (HTTP \(result.statusCode)): \(reason)")
@@ -2524,7 +2544,7 @@ index 0b8e0f2..d3d336b 100644
      private func validateTrustedDevice2FACode(code: String, context: TwoFactorAuthContext) async throws -> TwoFactorAuthValidationResult {
          var verifyRequest = makeTwoFactorAuthRequest(url: Constants.URLs.grandSlamValidate, context: context)
          verifyRequest.setValue(code, forHTTPHeaderField: "security-code")
-@@ -817,23 +1181,86 @@ public extension DeveloperPortal {
+@@ -817,23 +1205,86 @@ public extension DeveloperPortal {
                                        mode: String,
                                        context: TwoFactorAuthContext) async throws -> TwoFactorAuthValidationResult
      {
@@ -2620,7 +2640,7 @@ index 0b8e0f2..d3d336b 100644
      }
  
      private func parseTwoFactorAuthVerifyResponse(data: Data,
-@@ -843,12 +1270,9 @@ public extension DeveloperPortal {
+@@ -843,12 +1294,9 @@ public extension DeveloperPortal {
      {
          let verifyDictionary = parsePlistOrJSON(data)
          let (xmluiTitle, xmluiMessage) = parseXMLUIAlertMessage(from: data)
@@ -2636,7 +2656,7 @@ index 0b8e0f2..d3d336b 100644
  
          if errorCode == GrandSlamAuthErrorCodes.tooManyAttempts
              || errorCode == GrandSlamAuthErrorCodes.tooManyCodesRequested
-@@ -874,7 +1298,7 @@ public extension DeveloperPortal {
+@@ -874,7 +1322,7 @@ public extension DeveloperPortal {
              throw DeveloperPortalError.invalid2FAResponse(cause: message)
          }
  
@@ -2645,7 +2665,7 @@ index 0b8e0f2..d3d336b 100644
              let rawStr = prettyJSONString(from: data)
              let reason = errorMsg ?? HTTPStatusCodes.localizedDescription(for: statusCode)
              debugLog("[SideSign] 2FA verification failed (HTTP \(statusCode)): \(reason) - body: \(rawStr)")
-@@ -885,7 +1309,7 @@ public extension DeveloperPortal {
+@@ -885,7 +1333,7 @@ public extension DeveloperPortal {
              guard httpResponse?.allHeaderFields.keys.contains(where: { ($0 as? String)?.lowercased() == "x-apple-pe-token" }) == true else {
                  let rawStr = prettyJSONString(from: data)
                  let reason = errorMsg ?? "Incorrect verification code or missing session token"
@@ -2654,7 +2674,7 @@ index 0b8e0f2..d3d336b 100644
                  return .retry(message: reason)
              }
          }
-@@ -893,7 +1317,7 @@ public extension DeveloperPortal {
+@@ -893,7 +1341,7 @@ public extension DeveloperPortal {
          return .success
      }
  
@@ -2663,7 +2683,7 @@ index 0b8e0f2..d3d336b 100644
          let identityToken = "\(context.dsid):\(context.idmsToken)"
          let encodedIdentityToken = Data(identityToken.utf8).base64EncodedString()
  
-@@ -901,17 +1325,17 @@ public extension DeveloperPortal {
+@@ -901,17 +1349,17 @@ public extension DeveloperPortal {
          let a = context.anisetteData
          let h = customHeaders
          let headers: [String: String] = [
@@ -2685,7 +2705,7 @@ index 0b8e0f2..d3d336b 100644
              "X-Apple-I-MD-LU": a.localUserID,
              "X-Apple-I-MD-RINFO": a.routingInfo,
              "X-Apple-I-SRL-NO": a.serialNumber,
-@@ -924,7 +1348,7 @@ public extension DeveloperPortal {
+@@ -924,7 +1372,7 @@ public extension DeveloperPortal {
          return request
      }
  
@@ -3496,7 +3516,7 @@ index 0000000..ba99966
 +    }
 +}
 diff --git a/Tests/SideSignTests/SideSignTests.swift b/Tests/SideSignTests/SideSignTests.swift
-index 81e54fe..4403af5 100644
+index 81e54fe..dc8f428 100644
 --- a/Tests/SideSignTests/SideSignTests.swift
 +++ b/Tests/SideSignTests/SideSignTests.swift
 @@ -7,6 +7,7 @@
@@ -3507,7 +3527,7 @@ index 81e54fe..4403af5 100644
  @testable import SideSign
  import CodeSignKit
  import GSACryptoKit
-@@ -98,4 +99,96 @@ struct SideSignTests {
+@@ -98,4 +99,118 @@ struct SideSignTests {
          let decompressed = try reader.readCurrentFile()
          #expect(decompressed == testContent)
      }
@@ -3574,6 +3594,28 @@ index 81e54fe..4403af5 100644
 +
 +        #expect(portal.preferredPhoneID(from: challenge, mode: "sms") == "2")
 +        #expect(portal.preferredPhoneID(from: challenge, mode: "voice") == "3")
++    }
++
++    @Test
++    func probeChallengeReturnsTheRealPhoneID() {
++        let portal = DeveloperPortal.shared
++        let challenge: [String: any Sendable] = [
++            "mode": "sms",
++            "type": "verification",
++            "authenticationType": "hsa2",
++            "trustedPhoneNumbers": [
++                ["id": 2, "pushMode": "sms", "numberWithDialCode": "+1 •••-•••-1234"] as [String: any Sendable]
++            ],
++            "trustedPhoneNumber": [
++                "id": 2,
++                "pushMode": "sms",
++                "numberWithDialCode": "+1 •••-•••-1234"
++            ] as [String: any Sendable],
++            "securityCode": ["length": 6] as [String: any Sendable]
++        ]
++
++        #expect(portal.preferredPhoneID(from: challenge, mode: "sms") == "2")
++        #expect(portal.parseTrustedPhoneNumbers(from: challenge).map(\.id) == ["2"])
 +    }
 +
 +    @Test
