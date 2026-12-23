@@ -62,18 +62,24 @@
 - `SideSign` 完整编译通过，22 个测试全部通过（Docker `swift:6.0-noble`，Swift 6.0.3）。
 - `LiveContainer-SideStore/Dependencies/SideSign` 完整编译通过，22 个测试全部通过。
 - 使用真实 Apple provisioning 流程动态验证了 `ProvisioningEnd` → `SetIDMSRouting` → `headers`，以及 pending session 的 destroy 后重新 begin。
-- 修改过的 SideStore Swift 文件通过 `swiftc -parse`，构建脚本通过 `sh -n`。
+- 修改过的 SideStore Swift 文件（含 `ImportedAccount` 的旧字段兼容解码修复）通过 `swiftc -parse`，构建脚本通过 `sh -n`。
 
 已通过 GitHub Actions 的 macOS runner 完成完整 IPA 构建：
 
 - 构建仓库：<https://github.com/nfrhnh/sidestore-oda-fix>
-- 构建运行：<https://github.com/nfrhnh/sidestore-oda-fix/actions/runs/51239476810>
+- 构建运行：<https://github.com/nfrhnh/sidestore-oda-fix/actions/runs/51250412156>
 - 最终 IPA：`dist/LiveContainer+SideStore-oda-fix.ipa`
-- SHA-256：`71957389bd158f5cad9e084cabc449fc61a9b49143da24e2ea97429606a8840b`
+- SHA-256：`15c480eedd685787ec12ebc70425d023a6aed9718e24a9f41430f96551f0c5db`
+- 已检查新 IPA 中的 `SideStoreApp.framework/SideStore` 包含新的导出错误提示字符串，且不再包含旧的 `Account or signing data is missing`。
+
+真机验证结果：
+
+- 已在 iPhone 上用 iLoader 覆盖安装 `71957389...` 版本，确认登录和 SMS 2FA 恢复正常（`-22410` 修复生效）。
+- 本版新增的 `Export Account` On-Device 修复尚未做真机验证。
 
 尚未完成：
 
-- 真机登录验证。IPA 结构和 SideStore 二进制中的修复字符串已检查，但需要在 iPhone 上用 iLoader 安装后实际登录确认。
+- 在 iPhone 上用 iLoader 安装本版 IPA，验证 `Export Account` 不再报 `Account or signing data is missing`。
 
 ## 维护
 
