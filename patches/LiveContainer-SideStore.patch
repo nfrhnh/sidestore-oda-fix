@@ -19,7 +19,7 @@ index b9cf3952..cca91116 100644
        "identity" : "codesignkit",
        "kind" : "remoteSourceControl",
 diff --git a/AltStore/Types/ImportedAccount.swift b/AltStore/Types/ImportedAccount.swift
-index 0cf763b0..6b788e4f 100644
+index 0cf763b0..2fcba67a 100644
 --- a/AltStore/Types/ImportedAccount.swift
 +++ b/AltStore/Types/ImportedAccount.swift
 @@ -115,17 +115,13 @@ struct ImportedAccount: Codable {
@@ -31,8 +31,8 @@ index 0cf763b0..6b788e4f 100644
 -        } else {
 -            self.anisetteIdentifier = try container.decode(String.self, forKey: .legacyLocalUser)
 -        }
-+        self.anisetteIdentifier = (try container.decodeIfPresent(String.self, forKey: .anisetteIdentifier))
-+            ?? (try container.decodeIfPresent(String.self, forKey: .legacyLocalUser))
++        self.anisetteIdentifier = try container.decodeIfPresent(String.self, forKey: .anisetteIdentifier)
++            ?? container.decodeIfPresent(String.self, forKey: .legacyLocalUser)
 +            ?? ""
  
 -        if let adiBlob = try container.decodeIfPresent(String.self, forKey: .anisetteAdiBlob) {
@@ -40,8 +40,8 @@ index 0cf763b0..6b788e4f 100644
 -        } else {
 -            self.anisetteAdiBlob = try container.decode(String.self, forKey: .legacyAdiPB)
 -        }
-+        self.anisetteAdiBlob = (try container.decodeIfPresent(String.self, forKey: .anisetteAdiBlob))
-+            ?? (try container.decodeIfPresent(String.self, forKey: .legacyAdiPB))
++        self.anisetteAdiBlob = try container.decodeIfPresent(String.self, forKey: .anisetteAdiBlob)
++            ?? container.decodeIfPresent(String.self, forKey: .legacyAdiPB)
 +            ?? ""
      }
  

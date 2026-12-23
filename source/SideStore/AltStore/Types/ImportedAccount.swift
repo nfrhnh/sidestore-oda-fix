@@ -115,12 +115,12 @@ struct ImportedAccount: Codable {
             }
         }
 
-        self.anisetteIdentifier = (try container.decodeIfPresent(String.self, forKey: .anisetteIdentifier))
-            ?? (try container.decodeIfPresent(String.self, forKey: .legacyLocalUser))
+        self.anisetteIdentifier = try container.decodeIfPresent(String.self, forKey: .anisetteIdentifier)
+            ?? container.decodeIfPresent(String.self, forKey: .legacyLocalUser)
             ?? ""
 
-        self.anisetteAdiBlob = (try container.decodeIfPresent(String.self, forKey: .anisetteAdiBlob))
-            ?? (try container.decodeIfPresent(String.self, forKey: .legacyAdiPB))
+        self.anisetteAdiBlob = try container.decodeIfPresent(String.self, forKey: .anisetteAdiBlob)
+            ?? container.decodeIfPresent(String.self, forKey: .legacyAdiPB)
             ?? ""
     }
 
