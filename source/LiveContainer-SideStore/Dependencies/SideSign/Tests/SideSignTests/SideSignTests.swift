@@ -205,12 +205,28 @@ struct SideSignTests {
     }
 
     @Test
-    func grandSlamUsesCurrentMacIdentityAndJSONEndpoints() {
-        #expect(Constants.ClientInfo.grandSlamClientInfo.contains("<Mac OS X;27.2.1;26B131>"))
-        #expect(Constants.ClientInfo.grandSlamClientInfo.contains("com.apple.akd/1.0"))
-        #expect(Constants.GrandSlam.userAgent.contains("CFNetwork/3896.200.61"))
+    func grandSlamKeepsAnisetteModelAndUsesCurrentOS() {
+        let source = "<MacBookPro13,2> <Mac OS X;13.1;22C65> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
+        #expect(
+            Constants.ClientInfo.grandSlamClientInfo(from: source)
+                == "<MacBookPro13,2> <Mac OS X;26.6;25F84> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
+        )
+        #expect(Constants.GrandSlam.userAgent == "akd/1.0 CFNetwork/1404.0.5 Darwin/22.3.0")
         #expect(Constants.URLs.authOptions.absoluteString == "https://gsa.apple.com/auth")
         #expect(Constants.URLs.phoneVerify.absoluteString == "https://gsa.apple.com/auth/verify/phone")
         #expect(Constants.URLs.phoneSecurityCodeJSON.absoluteString == "https://gsa.apple.com/auth/verify/phone/securitycode")
+    }
+
+    @Test
+    func clientInfoRewritesOnlyTheOSAndKeepsTheModel() {
+        let remote = "<MacBookPro13,3> <Mac OS X;10.12.6;16G29> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
+        #expect(
+            Constants.ClientInfo.grandSlamClientInfo(from: remote)
+                == "<MacBookPro13,3> <Mac OS X;26.6;25F84> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
+        )
+        #expect(
+            Constants.ClientInfo.xcodeClientInfo(from: remote)
+                == "<MacBookPro13,3> <Mac OS X;26.6;25F84> <com.apple.AOSKit/282 (com.apple.dt.Xcode/3594.4.19)>"
+        )
     }
 }

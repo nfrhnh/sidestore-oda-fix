@@ -14,7 +14,8 @@ public actor SideSignConfigManager {
 
     private static let legacyGrandSlamUserAgents: Set<String> = [
         "AuthKit/1 (Macintosh; OS X 26.6) (com.apple.dt.Xcode/26.0)",
-        "akd/1.0 CFNetwork/1404.0.5 Darwin/22.3.0"
+        "akd/1.0 CFNetwork/1404.0.5 Darwin/22.3.0",
+        "akd/1.0 CFNetwork/3896.200.61 Darwin/27.2.0"
     ]
     
     private nonisolated var configFileURL: URL {

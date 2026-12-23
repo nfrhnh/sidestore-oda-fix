@@ -1491,7 +1491,7 @@ index 0000000..31c6f91
 +    }
 +}
 diff --git a/Sources/Constants.swift b/Sources/Constants.swift
-index 53d3070..45453b8 100644
+index 53d3070..fb9cd31 100644
 --- a/Sources/Constants.swift
 +++ b/Sources/Constants.swift
 @@ -15,7 +15,7 @@ public enum Constants {
@@ -1499,19 +1499,19 @@ index 53d3070..45453b8 100644
          public static let headerVersion  = "1.0.1"
          public static let authApp        = "com.apple.gs.xcode.auth"
 -        public static let userAgent      = "AuthKit/1 (Macintosh; OS X 26.6) (com.apple.dt.Xcode/26.0)"
-+        public static let userAgent      = "akd/1.0 CFNetwork/3896.200.61 Darwin/27.2.0"
++        public static let userAgent      = AnisetteConstants.defaultUserAgent
      }
  
      // https://idmsa.apple.com/appleauth/auth/devices
-@@ -32,6 +32,37 @@ public enum Constants {
+@@ -32,6 +32,46 @@ public enum Constants {
          public static let userAgent               = "Xcode"
      }
  
 +    public enum ClientInfo {
 +        public static let akdBundle   = "com.apple.AuthKit/1 (com.apple.akd/1.0)"
 +        public static let xcodeBundle = "com.apple.AOSKit/282 (com.apple.dt.Xcode/3594.4.19)"
-+        public static let defaultPlatform = "<MacBookPro17,1> <Mac OS X;27.2.1;26B131>"
-+        public static let grandSlamClientInfo = "<MacBookPro17,1> <Mac OS X;27.2.1;26B131> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
++        public static let grandSlamOS = "26.6;25F84"
++        public static let defaultPlatform = "<MacBookPro13,2> <Mac OS X;\(grandSlamOS)>"
 +
 +        public static func platformPrefix(from clientInfo: String) -> String {
 +            let groups = angleGroups(in: clientInfo)
@@ -1519,8 +1519,17 @@ index 53d3070..45453b8 100644
 +            return "<\(groups[0])> <\(groups[1])>"
 +        }
 +
++        public static func grandSlamClientInfo(from clientInfo: String) -> String {
++            let groups = angleGroups(in: clientInfo)
++            let model = groups.first ?? "MacBookPro13,2"
++            let bundle = groups.count >= 3 ? groups[2] : akdBundle
++            return "<\(model)> <Mac OS X;\(grandSlamOS)> <\(bundle)>"
++        }
++
 +        public static func xcodeClientInfo(from clientInfo: String) -> String {
-+            "\(platformPrefix(from: clientInfo)) <\(xcodeBundle)>"
++            let groups = angleGroups(in: clientInfo)
++            let model = groups.first ?? "MacBookPro13,2"
++            return "<\(model)> <Mac OS X;\(grandSlamOS)> <\(xcodeBundle)>"
 +        }
 +
 +        private static func angleGroups(in value: String) -> [String] {
@@ -1541,7 +1550,7 @@ index 53d3070..45453b8 100644
      public static let defaultAccountRepairMessage = "Your Apple ID requires account verification or terms agreement.\n" + 
                                                      "Please sign in to developer.apple.com or appleid.apple.com."
  
-@@ -47,12 +78,15 @@ public enum Constants {
+@@ -47,12 +87,15 @@ public enum Constants {
          public static let certificatesDeveloperPortal    = URL(string: "certificates", relativeTo: developerPortalV1Base)!
          public static let grandSlamAuth             = URL(string: "https://gsa.apple.com/grandslam/GsService2")!
          public static let grandSlamValidate         = URL(string: "https://gsa.apple.com/grandslam/GsService2/validate")!
@@ -1557,7 +1566,7 @@ index 53d3070..45453b8 100644
          public static let smsPut                    = URL(string: "https://gsa.apple.com/auth/verify/phone/put?mode=sms")!
          public static let appleAuthDevices          = URL(string: "https://idmsa.apple.com/appleauth/auth/devices")!
  
-@@ -192,7 +226,11 @@ public enum HTTPStatusCodes {
+@@ -192,7 +235,11 @@ public enum HTTPStatusCodes {
      public static let unauthorized        = 401
      public static let forbidden           = 403
      public static let notFound            = 404
@@ -1687,7 +1696,7 @@ index 0000000..a75c9d4
 +    }
 +}
 diff --git a/Sources/DeveloperPortal/Authentication.swift b/Sources/DeveloperPortal/Authentication.swift
-index 0b8e0f2..913c4bc 100644
+index 0b8e0f2..d60d362 100644
 --- a/Sources/DeveloperPortal/Authentication.swift
 +++ b/Sources/DeveloperPortal/Authentication.swift
 @@ -27,23 +27,7 @@ public extension DeveloperPortal {
@@ -1872,16 +1881,28 @@ index 0b8e0f2..913c4bc 100644
          let requestURL = Constants.URLs.grandSlamAuth
          let h = customHeaders
  
-@@ -319,7 +380,7 @@ public extension DeveloperPortal {
+@@ -312,6 +373,8 @@ public extension DeveloperPortal {
+         ]
+ 
+         let plistData = try PropertyListSerialization.data(fromPropertyList: parameters, format: .xml, options: 0)
++        let grandSlamClientInfo = Constants.ClientInfo.grandSlamClientInfo(from: anisetteData.clientInfo)
++        let userAgent = anisetteData.userAgent.isEmpty ? h.grandSlam.userAgent : anisetteData.userAgent
+ 
+         var request = URLRequest(url: requestURL)
+         request.httpMethod = "POST"
+@@ -319,9 +382,9 @@ public extension DeveloperPortal {
  
          let headers: [String: String] = [
              "Content-Type": "text/x-xml-plist",
 -            "X-MMe-Client-Info": anisetteData.clientInfo,
-+            "X-MMe-Client-Info": Constants.ClientInfo.grandSlamClientInfo,
++            "X-MMe-Client-Info": grandSlamClientInfo,
              "Accept": "*/*",
-             "User-Agent": h.grandSlam.userAgent,
+-            "User-Agent": h.grandSlam.userAgent,
++            "User-Agent": userAgent,
              "Connection": "close"
-@@ -339,27 +400,55 @@ public extension DeveloperPortal {
+         ]
+         headers.forEach { request.setValue($1, forHTTPHeaderField: $0) }
+@@ -339,27 +402,55 @@ public extension DeveloperPortal {
          }
  
          let httpResponse = response as? HTTPURLResponse
@@ -1942,7 +1963,7 @@ index 0b8e0f2..913c4bc 100644
          if errorCode != 0 {
              let errorDesc = status["em"] as? String
              debugLog("[SideSign] Auth endpoint returned error code \(errorCode): \(errorDesc ?? "No error message")")
-@@ -379,6 +468,26 @@ public extension DeveloperPortal {
+@@ -379,6 +470,26 @@ public extension DeveloperPortal {
          return dictionary
      }
  
@@ -1969,7 +1990,7 @@ index 0b8e0f2..913c4bc 100644
      private struct FetchedAuthToken {
          let token: String
          let creationDate: Date
-@@ -386,8 +495,17 @@ public extension DeveloperPortal {
+@@ -386,8 +497,17 @@ public extension DeveloperPortal {
          let timeToLive: TimeInterval?
      }
  
@@ -1989,7 +2010,7 @@ index 0b8e0f2..913c4bc 100644
  
          guard let encryptedToken = responseDictionary["et"] as? Data else {
              let payload = prettyJSONString(from: responseDictionary)
-@@ -459,34 +577,153 @@ public extension DeveloperPortal {
+@@ -459,34 +579,153 @@ public extension DeveloperPortal {
  
          let expiryDesc = expirationDate.map { ISO8601DateFormatter().string(from: $0) } ?? "unspecified"
          debugLog("[SideSign] Successfully obtained auth token for app: \(app) (TTL: \(ttlDesc), Expiry: \(expiryDesc))")
@@ -2163,7 +2184,7 @@ index 0b8e0f2..913c4bc 100644
      private func parseXMLUIAlertMessage(from data: Data) -> (title: String?, message: String?) {
          guard let str = String(data: data, encoding: .utf8) else { return (nil, nil) }
          if str.contains("<pinView") {
-@@ -595,6 +832,13 @@ public extension DeveloperPortal {
+@@ -595,6 +834,13 @@ public extension DeveloperPortal {
          if phoneNumbers.isEmpty, let statusDictionary {
              phoneNumbers = parseTrustedPhoneNumbers(from: statusDictionary)
          }
@@ -2177,7 +2198,7 @@ index 0b8e0f2..913c4bc 100644
  
          let preferredMode: TwoFactorDeliveryMode = isTrustedDevice ? .trustedDevice : .sms
  
-@@ -664,6 +908,35 @@ public extension DeveloperPortal {
+@@ -664,6 +910,35 @@ public extension DeveloperPortal {
          }
      }
  
@@ -2213,7 +2234,7 @@ index 0b8e0f2..913c4bc 100644
      private func sendTrustedDevice2FACodeRequest(context: TwoFactorAuthContext) async throws {
          debugLog("[SideSign] Requesting trusted device 2FA code...")
          verboseLog("[SideSign] sendTrustedDevice2FACodeRequest for dsid: \(context.dsid)")
-@@ -695,107 +968,222 @@ public extension DeveloperPortal {
+@@ -695,107 +970,222 @@ public extension DeveloperPortal {
          debugLog("[SideSign] Requesting secondary/phone 2FA code (mode: \(requestedMode), phoneID: \(requestedPhoneID ?? "auto"))...")
          verboseLog("[SideSign] sendPhone2FACodeRequest for dsid: \(context.dsid), requestedMode: \(requestedMode), phoneID: \(requestedPhoneID ?? "nil")")
  
@@ -2510,7 +2531,7 @@ index 0b8e0f2..913c4bc 100644
      private func validateTrustedDevice2FACode(code: String, context: TwoFactorAuthContext) async throws -> TwoFactorAuthValidationResult {
          var verifyRequest = makeTwoFactorAuthRequest(url: Constants.URLs.grandSlamValidate, context: context)
          verifyRequest.setValue(code, forHTTPHeaderField: "security-code")
-@@ -817,23 +1205,86 @@ public extension DeveloperPortal {
+@@ -817,23 +1207,86 @@ public extension DeveloperPortal {
                                        mode: String,
                                        context: TwoFactorAuthContext) async throws -> TwoFactorAuthValidationResult
      {
@@ -2606,7 +2627,7 @@ index 0b8e0f2..913c4bc 100644
      }
  
      private func parseTwoFactorAuthVerifyResponse(data: Data,
-@@ -843,12 +1294,9 @@ public extension DeveloperPortal {
+@@ -843,12 +1296,9 @@ public extension DeveloperPortal {
      {
          let verifyDictionary = parsePlistOrJSON(data)
          let (xmluiTitle, xmluiMessage) = parseXMLUIAlertMessage(from: data)
@@ -2622,7 +2643,7 @@ index 0b8e0f2..913c4bc 100644
  
          if errorCode == GrandSlamAuthErrorCodes.tooManyAttempts
              || errorCode == GrandSlamAuthErrorCodes.tooManyCodesRequested
-@@ -874,7 +1322,7 @@ public extension DeveloperPortal {
+@@ -874,7 +1324,7 @@ public extension DeveloperPortal {
              throw DeveloperPortalError.invalid2FAResponse(cause: message)
          }
  
@@ -2631,7 +2652,7 @@ index 0b8e0f2..913c4bc 100644
              let rawStr = prettyJSONString(from: data)
              let reason = errorMsg ?? HTTPStatusCodes.localizedDescription(for: statusCode)
              debugLog("[SideSign] 2FA verification failed (HTTP \(statusCode)): \(reason) - body: \(rawStr)")
-@@ -885,7 +1333,7 @@ public extension DeveloperPortal {
+@@ -885,7 +1335,7 @@ public extension DeveloperPortal {
              guard httpResponse?.allHeaderFields.keys.contains(where: { ($0 as? String)?.lowercased() == "x-apple-pe-token" }) == true else {
                  let rawStr = prettyJSONString(from: data)
                  let reason = errorMsg ?? "Incorrect verification code or missing session token"
@@ -2640,7 +2661,7 @@ index 0b8e0f2..913c4bc 100644
                  return .retry(message: reason)
              }
          }
-@@ -893,7 +1341,7 @@ public extension DeveloperPortal {
+@@ -893,25 +1343,27 @@ public extension DeveloperPortal {
          return .success
      }
  
@@ -2649,9 +2670,11 @@ index 0b8e0f2..913c4bc 100644
          let identityToken = "\(context.dsid):\(context.idmsToken)"
          let encodedIdentityToken = Data(identityToken.utf8).base64EncodedString()
  
-@@ -901,17 +1349,17 @@ public extension DeveloperPortal {
+         var request = URLRequest(url: url)
          let a = context.anisetteData
          let h = customHeaders
++        let grandSlamClientInfo = Constants.ClientInfo.grandSlamClientInfo(from: a.clientInfo)
++        let userAgent = a.userAgent.isEmpty ? h.grandSlam.userAgent : a.userAgent
          let headers: [String: String] = [
 -            "Accept": "application/x-buddyml",
 +            "Accept": sms ? "application/json" : "application/x-buddyml",
@@ -2659,7 +2682,7 @@ index 0b8e0f2..913c4bc 100644
 -            "Content-Type": "application/x-plist",
 -            "User-Agent": h.developerServices.userAgent,
 +            "Content-Type": sms ? "application/json" : "application/x-plist",
-+            "User-Agent": h.grandSlam.userAgent,
++            "User-Agent": userAgent,
              "X-Apple-App-Info": h.grandSlam.authApp,
              "X-Xcode-Version": context.xcodeVersion,
              "X-Apple-Identity-Token": encodedIdentityToken,
@@ -2667,11 +2690,11 @@ index 0b8e0f2..913c4bc 100644
              "X-Apple-I-MD-M": a.machineID,
              "X-Mme-Device-Id": a.deviceID,
 -            "X-MMe-Client-Info": a.clientInfo,
-+            "X-MMe-Client-Info": Constants.ClientInfo.grandSlamClientInfo,
++            "X-MMe-Client-Info": grandSlamClientInfo,
              "X-Apple-I-MD-LU": a.localUserID,
              "X-Apple-I-MD-RINFO": a.routingInfo,
              "X-Apple-I-SRL-NO": a.serialNumber,
-@@ -924,7 +1372,7 @@ public extension DeveloperPortal {
+@@ -924,7 +1376,7 @@ public extension DeveloperPortal {
          return request
      }
  
@@ -3482,7 +3505,7 @@ index 0000000..ba99966
 +    }
 +}
 diff --git a/Tests/SideSignTests/SideSignTests.swift b/Tests/SideSignTests/SideSignTests.swift
-index 81e54fe..dc8f428 100644
+index 81e54fe..eccb134 100644
 --- a/Tests/SideSignTests/SideSignTests.swift
 +++ b/Tests/SideSignTests/SideSignTests.swift
 @@ -7,6 +7,7 @@
@@ -3493,7 +3516,7 @@ index 81e54fe..dc8f428 100644
  @testable import SideSign
  import CodeSignKit
  import GSACryptoKit
-@@ -98,4 +99,118 @@ struct SideSignTests {
+@@ -98,4 +99,134 @@ struct SideSignTests {
          let decompressed = try reader.readCurrentFile()
          #expect(decompressed == testContent)
      }
@@ -3603,12 +3626,28 @@ index 81e54fe..dc8f428 100644
 +    }
 +
 +    @Test
-+    func grandSlamUsesCurrentMacIdentityAndJSONEndpoints() {
-+        #expect(Constants.ClientInfo.grandSlamClientInfo.contains("<Mac OS X;27.2.1;26B131>"))
-+        #expect(Constants.ClientInfo.grandSlamClientInfo.contains("com.apple.akd/1.0"))
-+        #expect(Constants.GrandSlam.userAgent.contains("CFNetwork/3896.200.61"))
++    func grandSlamKeepsAnisetteModelAndUsesCurrentOS() {
++        let source = "<MacBookPro13,2> <Mac OS X;13.1;22C65> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
++        #expect(
++            Constants.ClientInfo.grandSlamClientInfo(from: source)
++                == "<MacBookPro13,2> <Mac OS X;26.6;25F84> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
++        )
++        #expect(Constants.GrandSlam.userAgent == "akd/1.0 CFNetwork/1404.0.5 Darwin/22.3.0")
 +        #expect(Constants.URLs.authOptions.absoluteString == "https://gsa.apple.com/auth")
 +        #expect(Constants.URLs.phoneVerify.absoluteString == "https://gsa.apple.com/auth/verify/phone")
 +        #expect(Constants.URLs.phoneSecurityCodeJSON.absoluteString == "https://gsa.apple.com/auth/verify/phone/securitycode")
++    }
++
++    @Test
++    func clientInfoRewritesOnlyTheOSAndKeepsTheModel() {
++        let remote = "<MacBookPro13,3> <Mac OS X;10.12.6;16G29> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
++        #expect(
++            Constants.ClientInfo.grandSlamClientInfo(from: remote)
++                == "<MacBookPro13,3> <Mac OS X;26.6;25F84> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
++        )
++        #expect(
++            Constants.ClientInfo.xcodeClientInfo(from: remote)
++                == "<MacBookPro13,3> <Mac OS X;26.6;25F84> <com.apple.AOSKit/282 (com.apple.dt.Xcode/3594.4.19)>"
++        )
 +    }
  }

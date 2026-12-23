@@ -15,7 +15,7 @@ public enum Constants {
         public static let service        = "iCloud"
         public static let headerVersion  = "1.0.1"
         public static let authApp        = "com.apple.gs.xcode.auth"
-        public static let userAgent      = "akd/1.0 CFNetwork/3896.200.61 Darwin/27.2.0"
+        public static let userAgent      = AnisetteConstants.defaultUserAgent
     }
 
     // https://idmsa.apple.com/appleauth/auth/devices
@@ -35,8 +35,8 @@ public enum Constants {
     public enum ClientInfo {
         public static let akdBundle   = "com.apple.AuthKit/1 (com.apple.akd/1.0)"
         public static let xcodeBundle = "com.apple.AOSKit/282 (com.apple.dt.Xcode/3594.4.19)"
-        public static let defaultPlatform = "<MacBookPro17,1> <Mac OS X;27.2.1;26B131>"
-        public static let grandSlamClientInfo = "<MacBookPro17,1> <Mac OS X;27.2.1;26B131> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
+        public static let grandSlamOS = "26.6;25F84"
+        public static let defaultPlatform = "<MacBookPro13,2> <Mac OS X;\(grandSlamOS)>"
 
         public static func platformPrefix(from clientInfo: String) -> String {
             let groups = angleGroups(in: clientInfo)
@@ -44,8 +44,17 @@ public enum Constants {
             return "<\(groups[0])> <\(groups[1])>"
         }
 
+        public static func grandSlamClientInfo(from clientInfo: String) -> String {
+            let groups = angleGroups(in: clientInfo)
+            let model = groups.first ?? "MacBookPro13,2"
+            let bundle = groups.count >= 3 ? groups[2] : akdBundle
+            return "<\(model)> <Mac OS X;\(grandSlamOS)> <\(bundle)>"
+        }
+
         public static func xcodeClientInfo(from clientInfo: String) -> String {
-            "\(platformPrefix(from: clientInfo)) <\(xcodeBundle)>"
+            let groups = angleGroups(in: clientInfo)
+            let model = groups.first ?? "MacBookPro13,2"
+            return "<\(model)> <Mac OS X;\(grandSlamOS)> <\(xcodeBundle)>"
         }
 
         private static func angleGroups(in value: String) -> [String] {

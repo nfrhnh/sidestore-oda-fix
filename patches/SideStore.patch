@@ -152,22 +152,23 @@ index c426783..419b7ae 100644
              debugLog("[AuthManager] Resetting Anisette header customizations to defaults.")
              AnisetteConfigManager.shared.resetToDefaults()
 diff --git a/SideStore/Core/Auth/SideSignConfigManager.swift b/SideStore/Core/Auth/SideSignConfigManager.swift
-index 4289e23..7d0751c 100644
+index 4289e23..70d16df 100644
 --- a/SideStore/Core/Auth/SideSignConfigManager.swift
 +++ b/SideStore/Core/Auth/SideSignConfigManager.swift
-@@ -11,6 +11,11 @@ import SideSign
+@@ -11,6 +11,12 @@ import SideSign
  
  public actor SideSignConfigManager {
      public static let shared = SideSignConfigManager()
 +
 +    private static let legacyGrandSlamUserAgents: Set<String> = [
 +        "AuthKit/1 (Macintosh; OS X 26.6) (com.apple.dt.Xcode/26.0)",
-+        "akd/1.0 CFNetwork/1404.0.5 Darwin/22.3.0"
++        "akd/1.0 CFNetwork/1404.0.5 Darwin/22.3.0",
++        "akd/1.0 CFNetwork/3896.200.61 Darwin/27.2.0"
 +    ]
      
      private nonisolated var configFileURL: URL {
          let libraryDirectory = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask).first!
-@@ -20,8 +25,12 @@ public actor SideSignConfigManager {
+@@ -20,8 +26,12 @@ public actor SideSignConfigManager {
      public func loadConfig() -> SideSignHeaders {
          if let data = try? Data(contentsOf: configFileURL),
             let config = try? Foundation.JSONDecoder().decode(SideSignHeaders.self, from: data) {
@@ -182,7 +183,7 @@ index 4289e23..7d0751c 100644
          }
          let defaultConfig = SideSignHeaders()
          DeveloperPortal.shared.customHeaders = defaultConfig
-@@ -31,11 +40,32 @@ public actor SideSignConfigManager {
+@@ -31,11 +41,32 @@ public actor SideSignConfigManager {
      public nonisolated func applyConfigToDeveloperPortal() {
          if let data = try? Data(contentsOf: configFileURL),
             let config = try? Foundation.JSONDecoder().decode(SideSignHeaders.self, from: data) {

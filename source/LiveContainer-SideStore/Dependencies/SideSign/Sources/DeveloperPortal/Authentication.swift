@@ -373,6 +373,8 @@ public extension DeveloperPortal {
         ]
 
         let plistData = try PropertyListSerialization.data(fromPropertyList: parameters, format: .xml, options: 0)
+        let grandSlamClientInfo = Constants.ClientInfo.grandSlamClientInfo(from: anisetteData.clientInfo)
+        let userAgent = anisetteData.userAgent.isEmpty ? h.grandSlam.userAgent : anisetteData.userAgent
 
         var request = URLRequest(url: requestURL)
         request.httpMethod = "POST"
@@ -380,9 +382,9 @@ public extension DeveloperPortal {
 
         let headers: [String: String] = [
             "Content-Type": "text/x-xml-plist",
-            "X-MMe-Client-Info": Constants.ClientInfo.grandSlamClientInfo,
+            "X-MMe-Client-Info": grandSlamClientInfo,
             "Accept": "*/*",
-            "User-Agent": h.grandSlam.userAgent,
+            "User-Agent": userAgent,
             "Connection": "close"
         ]
         headers.forEach { request.setValue($1, forHTTPHeaderField: $0) }
@@ -1348,18 +1350,20 @@ public extension DeveloperPortal {
         var request = URLRequest(url: url)
         let a = context.anisetteData
         let h = customHeaders
+        let grandSlamClientInfo = Constants.ClientInfo.grandSlamClientInfo(from: a.clientInfo)
+        let userAgent = a.userAgent.isEmpty ? h.grandSlam.userAgent : a.userAgent
         let headers: [String: String] = [
             "Accept": sms ? "application/json" : "application/x-buddyml",
             "Accept-Language": "en-us",
             "Content-Type": sms ? "application/json" : "application/x-plist",
-            "User-Agent": h.grandSlam.userAgent,
+            "User-Agent": userAgent,
             "X-Apple-App-Info": h.grandSlam.authApp,
             "X-Xcode-Version": context.xcodeVersion,
             "X-Apple-Identity-Token": encodedIdentityToken,
             "X-Apple-I-MD": a.oneTimePassword,
             "X-Apple-I-MD-M": a.machineID,
             "X-Mme-Device-Id": a.deviceID,
-            "X-MMe-Client-Info": Constants.ClientInfo.grandSlamClientInfo,
+            "X-MMe-Client-Info": grandSlamClientInfo,
             "X-Apple-I-MD-LU": a.localUserID,
             "X-Apple-I-MD-RINFO": a.routingInfo,
             "X-Apple-I-SRL-NO": a.serialNumber,
