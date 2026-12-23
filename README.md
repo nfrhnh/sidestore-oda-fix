@@ -65,9 +65,9 @@
 已通过 GitHub Actions 的 macOS runner 完成完整 IPA 构建：
 
 - 构建仓库：<https://github.com/nfrhnh/sidestore-oda-fix>
-- 构建运行：<https://github.com/nfrhnh/sidestore-oda-fix/actions/runs/51110382368>
+- 构建运行：<https://github.com/nfrhnh/sidestore-oda-fix/actions/runs/51150885107>
 - 最终 IPA：`dist/LiveContainer+SideStore-oda-fix.ipa`
-- SHA-256：`0d7b8d28075d7857f43aaf90d707f0c923715aae469c10a0777343aad2fa5f96`
+- SHA-256：`622c2ac505c2638ed7b547befcb83d39885a9650d068bf129b1b5b00341057e6`
 
 尚未完成：
 
